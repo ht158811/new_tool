@@ -22,6 +22,9 @@ class ModelTestConfig:
     max_detections: int
     device: str
     overwrite_existing: bool = False
+    generate_visualizations: bool = False
+    visualization_output: str = ""
+    batch_size: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,3 +46,5 @@ class ModelTestResult:
     skipped_existing: int
     cancelled: bool = False
     failure_messages: tuple[str, ...] = ()
+    generated_visualizations: int = 0
+    visualization_output: str = ""

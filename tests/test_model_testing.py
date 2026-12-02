@@ -59,6 +59,7 @@ class ModelTestServiceTests(unittest.TestCase):
         records: list[dict[str, object]] = []
         for name in image_names:
             image = root / name
+            image.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", (32, 24), "white").save(image)
             records.append({"image_path": str(image), "annotation_path": None})
         model = root / "model.pt"
@@ -80,10 +81,14 @@ class ModelTestServiceTests(unittest.TestCase):
         model: Path,
         model_type: ModelType = ModelType.YOLO_DETECTION,
         overwrite: bool = False,
+        generate_visualizations: bool = False,
+        visualization_output: Path | None = None,
+        batch_size: int = 1,
     ) -> ModelTestConfig:
         return ModelTestConfig(
             project.id, dataset.id, str(model), model_type, 640, 640,
-            0.25, 0.7, 300, "cpu", overwrite,
+            0.25, 0.7, 300, "cpu", overwrite, generate_visualizations,
+            str(visualization_output) if visualization_output else "", batch_size,
         )
 
     def test_generates_labelme_json_beside_image_without_modifying_image(self) -> None:
@@ -158,6 +163,126 @@ class ModelTestServiceTests(unittest.TestCase):
             self.assertEqual(document["shapes"][0]["shape_type"], "polygon")
             self.assertEqual(len(document["shapes"][0]["points"]), 4)
 
+    def test_generates_half_size_box_only_visualization_outside_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / "dataset"
+            root.mkdir()
+            repository, project, dataset, model, records = self._context(
+                root, ("nested/sample.png",)
+            )
+            output = workspace / "dataset_model_results"
+
+            result = ModelTestService(repository, _Cache(records), _Runner()).execute(
+                self._config(
+                    project, dataset, model,
+                    generate_visualizations=True,
+                    visualization_output=output,
+                )
+            )
+
+            rendered_path = output / "nested" / "sample.png"
+            self.assertTrue(rendered_path.is_file())
+            with Image.open(rendered_path) as rendered:
+                self.assertEqual(rendered.size, (16, 12))
+                pixels = list(rendered.convert("RGB").get_flattened_data())
+            self.assertTrue(any(r > 240 and g > 240 and b < 30 for r, g, b in pixels))
+            self.assertEqual(result.generated_visualizations, 1)
+            self.assertEqual(result.visualization_output, str(output.resolve()))
+
+    def test_visualization_still_runs_when_existing_json_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / "dataset"
+            root.mkdir()
+            repository, project, dataset, model, records = self._context(root)
+            annotation = root / "sample.json"
+            annotation.write_text('{"sentinel": true}', encoding="utf-8")
+            output = workspace / "results"
+            runner = _Runner()
+
+            result = ModelTestService(repository, _Cache(records), runner).execute(
+                self._config(
+                    project, dataset, model,
+                    generate_visualizations=True,
+                    visualization_output=output,
+                )
+            )
+
+            self.assertEqual(runner.predict_calls, 1)
+            self.assertEqual(result.skipped_existing, 1)
+            self.assertEqual(result.generated_annotations, 0)
+            self.assertEqual(result.generated_visualizations, 1)
+            self.assertTrue((output / "sample.jpg").is_file())
+            self.assertEqual(json.loads(annotation.read_text(encoding="utf-8")), {"sentinel": True})
+
+    def test_visualization_output_cannot_be_inside_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, project, dataset, model, records = self._context(root)
+            with self.assertRaisesRegex(ValueError, "数据集根目录之外"):
+                ModelTestService(repository, _Cache(records), _Runner()).execute(
+                    self._config(
+                        project, dataset, model,
+                        generate_visualizations=True,
+                        visualization_output=root / "results",
+                    )
+                )
+
+    def test_uses_configured_batch_size_for_multiple_images(self) -> None:
+        class BatchRunner(_Runner):
+            def __init__(self) -> None:
+                super().__init__()
+                self.batch_calls: list[int] = []
+
+            def predict_batch(
+                self, image_paths: list[str], config: ModelTestConfig
+            ) -> list[dict[str, object]]:
+                self.batch_calls.append(len(image_paths))
+                return [super(BatchRunner, self).predict(path, config) for path in image_paths]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, project, dataset, model, records = self._context(
+                root, tuple(f"image_{index}.jpg" for index in range(5))
+            )
+            runner = BatchRunner()
+
+            result = ModelTestService(repository, _Cache(records), runner).execute(
+                self._config(project, dataset, model, batch_size=2)
+            )
+
+            self.assertEqual(runner.batch_calls, [2, 2, 1])
+            self.assertEqual(result.succeeded, 5)
+            self.assertEqual(result.generated_annotations, 5)
+
+    def test_failed_batch_falls_back_to_individual_images(self) -> None:
+        class BatchFailingRunner(_Runner):
+            def __init__(self) -> None:
+                super().__init__()
+                self.batch_attempts = 0
+
+            def predict_batch(
+                self, image_paths: list[str], config: ModelTestConfig
+            ) -> list[dict[str, object]]:
+                self.batch_attempts += 1
+                raise RuntimeError("CUDA out of memory")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, project, dataset, model, records = self._context(
+                root, ("one.jpg", "two.jpg", "three.jpg")
+            )
+            runner = BatchFailingRunner()
+
+            result = ModelTestService(repository, _Cache(records), runner).execute(
+                self._config(project, dataset, model, batch_size=3)
+            )
+
+            self.assertEqual(runner.batch_attempts, 1)
+            self.assertEqual(runner.predict_calls, 3)
+            self.assertEqual(result.succeeded, 3)
+
     def test_cancellation_discards_all_pending_annotations(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -175,6 +300,29 @@ class ModelTestServiceTests(unittest.TestCase):
             self.assertEqual(result.generated_annotations, 0)
             self.assertFalse((root / "one.json").exists())
             self.assertFalse((root / "two.json").exists())
+
+    def test_cancellation_discards_pending_visualizations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            root = workspace / "dataset"
+            root.mkdir()
+            repository, project, dataset, model, records = self._context(
+                root, ("one.jpg", "two.jpg")
+            )
+            output = workspace / "results"
+            runner = _Runner()
+
+            result = ModelTestService(repository, _Cache(records), runner).execute(
+                self._config(
+                    project, dataset, model,
+                    generate_visualizations=True,
+                    visualization_output=output,
+                ),
+                is_cancelled=lambda: runner.predict_calls >= 1,
+            )
+
+            self.assertTrue(result.cancelled)
+            self.assertFalse(output.exists())
 
     def test_clamps_model_coordinates_to_image_bounds(self) -> None:
         class OutOfBoundsRunner(_Runner):
@@ -240,6 +388,34 @@ class ModelTestServiceTests(unittest.TestCase):
 
 
 class UltralyticsRunnerTests(unittest.TestCase):
+    def test_predict_batch_passes_multiple_sources_and_batch_size(self) -> None:
+        class FakeModel:
+            def __init__(self) -> None:
+                self.arguments: dict[str, object] = {}
+
+            def predict(self, **arguments):
+                self.arguments = arguments
+                return [
+                    types.SimpleNamespace(
+                        orig_shape=(24, 32), speed={}, boxes=None, masks=None,
+                    )
+                    for _ in arguments["source"]
+                ]
+
+        runner = UltralyticsRunner()
+        model = FakeModel()
+        runner._model = model
+        config = ModelTestConfig(
+            "project", "dataset", "model.pt", ModelType.YOLO_DETECTION,
+            640, 640, 0.25, 0.7, 300, "cpu", batch_size=4,
+        )
+
+        results = runner.predict_batch(["one.jpg", "two.jpg"], config)
+
+        self.assertEqual(model.arguments["source"], ["one.jpg", "two.jpg"])
+        self.assertEqual(model.arguments["batch"], 2)
+        self.assertEqual(len(results), 2)
+
     def test_device_normalization_rejects_cuda_in_cpu_only_environment(self) -> None:
         fake_torch = types.SimpleNamespace(
             cuda=types.SimpleNamespace(

@@ -107,6 +107,14 @@ class ModelTestPage(QWidget):
         parameters.addWidget(self._max_detections)
         form.addRow("推理参数", parameters)
 
+        self._batch_size = QSpinBox()
+        self._batch_size.setRange(1, 64)
+        self._batch_size.setValue(4)
+        self._batch_size.setToolTip(
+            "每次送入模型的图片数量；显存不足时请降低为 2 或 1"
+        )
+        form.addRow("批量大小（Batch）", self._batch_size)
+
         self._device = QLineEdit()
         self._device.setPlaceholderText("推荐留空自动选择；也可输入 cpu、0、0,1")
         form.addRow("运行设备", self._device)
@@ -120,8 +128,27 @@ class ModelTestPage(QWidget):
         self._overwrite_existing = QCheckBox("覆盖已有 LabelMe JSON")
         self._overwrite_existing.setToolTip("默认跳过已有 JSON；勾选后，模型结果会替换原标注")
         form.addRow("已有标注", self._overwrite_existing)
+
+        self._generate_visualizations = QCheckBox("生成带标注框的结果图")
+        self._generate_visualizations.setToolTip(
+            "结果图宽高缩放为原图的 50%，只绘制醒目矩形框，不显示标签名"
+        )
+        form.addRow("结果图", self._generate_visualizations)
+        self._visualization_output = QLineEdit()
+        self._visualization_output.setPlaceholderText("默认保存到数据集根目录旁的独立文件夹")
+        visualization_row = QHBoxLayout()
+        visualization_row.addWidget(self._visualization_output, 1)
+        self._visualization_browse = QPushButton("浏览")
+        self._visualization_browse.clicked.connect(self._browse_visualization_output)
+        visualization_row.addWidget(self._visualization_browse)
+        form.addRow("结果图目录", visualization_row)
+        self._suggested_visualization_output = ""
+        self._generate_visualizations.toggled.connect(self._visualization_toggled)
+        self._dataset.currentIndexChanged.connect(self._sync_visualization_output)
+        self._visualization_toggled(False)
         warning = QLabel(
-            "默认跳过已有 JSON。全部图片推理结束后才统一写入；中途取消不会写入任何标注。"
+            "默认跳过已有 JSON。结果图保存到数据集外部，保留相对目录；"
+            "全部图片推理结束后才统一写入，中途取消不会写入任何结果。"
         )
         warning.setWordWrap(True)
         warning.setStyleSheet("color: #b26a00;")
@@ -129,7 +156,9 @@ class ModelTestPage(QWidget):
         root.addWidget(card)
 
         action_row = QHBoxLayout()
-        self._start = QPushButton("开始推理并生成标注")
+        self._start = QPushButton()
+        self._generate_visualizations.toggled.connect(self._update_start_button_text)
+        self._update_start_button_text(self._generate_visualizations.isChecked())
         self._start.clicked.connect(self._start_test)
         self._cancel = QPushButton("取消")
         self._cancel.setEnabled(False)
@@ -206,6 +235,44 @@ class ModelTestPage(QWidget):
         if path:
             self._model_path.setText(path)
 
+    def _browse_visualization_output(self) -> None:
+        start = self._visualization_output.text().strip()
+        if start and not Path(start).is_dir():
+            start = str(Path(start).parent)
+        path = QFileDialog.getExistingDirectory(self, "选择结果图保存目录", start)
+        if path:
+            self._visualization_output.setText(path)
+
+    def _visualization_toggled(self, checked: bool) -> None:
+        self._visualization_output.setEnabled(checked)
+        self._visualization_browse.setEnabled(checked)
+        if checked:
+            self._sync_visualization_output()
+
+    def _update_start_button_text(self, generate_visualizations: bool) -> None:
+        self._start.setText(
+            "开始推理并生成标注及带框图片"
+            if generate_visualizations else "开始推理并生成标注"
+        )
+
+    def _sync_visualization_output(self) -> None:
+        if not self._generate_visualizations.isChecked():
+            return
+        project_id = self._project.currentData()
+        dataset_id = self._dataset.currentData()
+        if not project_id or not dataset_id:
+            return
+        try:
+            dataset = self._project_service.get_project(project_id).find_dataset(dataset_id)
+        except (KeyError, ValueError):
+            return
+        root = Path(dataset.root_path).expanduser().resolve()
+        suggestion = str(root.parent / f"{root.name}_model_results")
+        current = self._visualization_output.text().strip()
+        if not current or current == self._suggested_visualization_output:
+            self._visualization_output.setText(suggestion)
+        self._suggested_visualization_output = suggestion
+
     def _build_config(self) -> ModelTestConfig:
         project_id = self._project.currentData()
         dataset_id = self._dataset.currentData()
@@ -226,6 +293,9 @@ class ModelTestPage(QWidget):
             max_detections=self._max_detections.value(),
             device=self._device.text().strip(),
             overwrite_existing=self._overwrite_existing.isChecked(),
+            generate_visualizations=self._generate_visualizations.isChecked(),
+            visualization_output=self._visualization_output.text().strip(),
+            batch_size=self._batch_size.value(),
         )
 
     def _start_test(self) -> None:
@@ -266,21 +336,30 @@ class ModelTestPage(QWidget):
 
     def _completed(self, result) -> None:
         if result.cancelled:
-            self._status.setText("已取消，未写入任何 LabelMe JSON")
+            self._status.setText("已取消，未写入任何标注或结果图")
             self._report.setPlainText(
                 f"已处理 {result.succeeded + result.failed + result.skipped_existing}/"
-                f"{result.total} 张图片。由于任务被取消，本次推理结果均未写入数据集。"
+                f"{result.total} 张图片。由于任务被取消，本次推理结果均未写入。"
             )
             return
         summary = (
             f"模型测试完成：共 {result.total} 张，成功推理 {result.succeeded} 张，"
             f"生成 LabelMe JSON {result.generated_annotations} 个，"
+            f"生成带框结果图 {result.generated_visualizations} 张，"
             f"跳过已有标注 {result.skipped_existing} 个，失败 {result.failed} 张。"
         )
         self._status.setText(summary)
         self._report.setPlainText(
-            summary + "\n\n标注文件已保存到对应原图片所在目录。"
-            "请返回项目首页重新扫描该数据集，以刷新有效标注数量和类别。"
+            summary
+            + (
+                "\n\n标注文件已保存到对应原图片所在目录。"
+                "\n请返回项目首页重新扫描该数据集，以刷新有效标注数量和类别。"
+                if result.generated_annotations else ""
+            )
+            + (
+                f"\n带框结果图目录：{result.visualization_output}"
+                if result.visualization_output else ""
+            )
             + (
                 "\n\n失败详情（最多显示 20 条）：\n"
                 + "\n".join(result.failure_messages)

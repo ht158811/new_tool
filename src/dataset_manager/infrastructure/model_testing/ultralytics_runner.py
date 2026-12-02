@@ -46,11 +46,19 @@ class UltralyticsRunner:
         return {"backend": "ultralytics", "task": actual, "classes": self._model_names}
 
     def predict(self, image_path: str, config: ModelTestConfig) -> dict[str, Any]:
+        return self.predict_batch([image_path], config)[0]
+
+    def predict_batch(
+        self, image_paths: list[str], config: ModelTestConfig
+    ) -> list[dict[str, Any]]:
         if self._model is None:
             raise RuntimeError("模型尚未加载")
+        if not image_paths:
+            return []
         arguments: dict[str, Any] = {
-            "source": image_path,
+            "source": image_paths,
             "imgsz": (config.image_height, config.image_width),
+            "batch": min(config.batch_size, len(image_paths)),
             "verbose": False,
             "conf": config.confidence,
             "iou": config.iou_threshold,
@@ -61,9 +69,16 @@ class UltralyticsRunner:
         if device is not None:
             arguments["device"] = device
         results = self._model.predict(**arguments)
-        if not results:
-            return {"detections": [], "segments": [], "speed_ms": {}}
-        result = results[0]
+        if len(results) != len(image_paths):
+            raise RuntimeError(
+                f"批量推理返回数量异常：输入 {len(image_paths)} 张，"
+                f"返回 {len(results)} 个结果"
+            )
+        return [self._result_payload(result, config.model_type) for result in results]
+
+    def _result_payload(
+        self, result: Any, model_type: ModelType
+    ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "original_shape": list(getattr(result, "orig_shape", ())),
             "speed_ms": {
@@ -72,7 +87,7 @@ class UltralyticsRunner:
             },
         }
         payload["detections"] = self._detections(result)
-        if config.model_type is ModelType.YOLO_SEGMENTATION:
+        if model_type is ModelType.YOLO_SEGMENTATION:
             payload["segments"] = self._segments(result)
         return payload
 
