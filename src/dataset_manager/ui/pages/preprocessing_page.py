@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from dataset_manager.application.preprocessing.models import (
-    AugmentationConfig, ConversionConfig, ConversionTarget, CropConfig,
+    AugmentationConfig, BlankImageConfig, ConversionConfig, ConversionTarget, CropConfig,
     LabelRenameConfig, LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
     ProcessingProgress, ProcessingScope,
 )
@@ -132,6 +132,7 @@ class PreprocessingPage(QWidget):
             (OperationType.LABEL_RENAME, "批量标签重命名", 4),
             (OperationType.CONVERSION, "格式转换", 5),
             (OperationType.DELETE_UNANNOTATED, "删除无 JSON 图片", 6),
+            (OperationType.DELETE_BLANK, "删除空白图片", 7),
         ):
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, operation.value)
@@ -141,6 +142,15 @@ class PreprocessingPage(QWidget):
             self._operation_list.addItem(item)
         self._operation_list.currentItemChanged.connect(self._operation_item_selected)
         operation_layout.addWidget(self._operation_list)
+        thread_row = QHBoxLayout()
+        thread_row.addWidget(QLabel("并行线程数"))
+        self._worker_count = self._spin(1, 32, 4)
+        self._worker_count.setToolTip(
+            "用于裁剪、增强、标签分割和空白图片识别；磁盘较慢时不宜设置过大"
+        )
+        thread_row.addWidget(self._worker_count)
+        thread_row.addStretch()
+        operation_layout.addLayout(thread_row)
         root.addWidget(operation_box)
 
         config_box = QGroupBox("当前处理配置")
@@ -155,6 +165,7 @@ class PreprocessingPage(QWidget):
         self._config_stack.addWidget(self._build_label_rename_panel())
         self._config_stack.addWidget(self._build_conversion_panel())
         self._config_stack.addWidget(self._build_delete_unannotated_panel())
+        self._config_stack.addWidget(self._build_delete_blank_panel())
         config_layout.addWidget(self._config_stack)
         root.addWidget(config_box)
 
@@ -385,7 +396,31 @@ class PreprocessingPage(QWidget):
         form = QFormLayout(panel)
         warning = QLabel(
             "直接删除当前数据集原目录及其子目录中没有对应 LabelMe JSON 的图片。"
-            "执行前会再次检查同名 JSON 和 JSON 的 imagePath 关联；操作完成后请重新扫描数据集。"
+            "以当前扫描结果为准，不再次检查同名 JSON 或 imagePath；操作完成后请重新扫描数据集。"
+        )
+        warning.setWordWrap(True)
+        warning.setStyleSheet("color: #c62828; font-weight: 600;")
+        form.addRow(warning)
+        return panel
+
+    def _build_delete_blank_panel(self) -> QWidget:
+        panel = QWidget()
+        form = QFormLayout(panel)
+        self._blank_min_area = self._spin(1, 1_000_000, 100)
+        self._blank_min_area.setToolTip(
+            "pcb_0915 默认值为 100；数值越大，判为空白的图片越多"
+        )
+        form.addRow("最小边缘连通域面积", self._blank_min_area)
+        algorithm = QLabel(
+            "使用 pcb_0915 的生产识别算法：先定位绿色 PCB 区域，再通过 "
+            "Laplacian 边缘连通域判断是否有板。无 PCB 区域或最大连通域面积低于"
+            "设定值时判为空白。"
+        )
+        algorithm.setWordWrap(True)
+        form.addRow(algorithm)
+        warning = QLabel(
+            "此功能直接永久删除原目录中的空白图片；若图片已配对 JSON，"
+            "将同时删除该 JSON。执行过程中使用暂存目录，取消或失败会恢复文件。"
         )
         warning.setWordWrap(True)
         warning.setStyleSheet("color: #c62828; font-weight: 600;")
@@ -481,6 +516,7 @@ class PreprocessingPage(QWidget):
         self._config_stack.setCurrentIndex(index)
         in_place = operation in {
             OperationType.LABEL_RENAME, OperationType.DELETE_UNANNOTATED,
+            OperationType.DELETE_BLANK,
         }
         self._output_box.setTitle(
             "输出目录（当前功能直接操作原数据，无需填写）"
@@ -501,6 +537,8 @@ class PreprocessingPage(QWidget):
                 scope is ProcessingScope.VALID_ANNOTATIONS if label_operation
                 else scope is ProcessingScope.WITHOUT_JSON
                 if operation is OperationType.DELETE_UNANNOTATED
+                else scope is ProcessingScope.ALL_IMAGES
+                if operation is OperationType.DELETE_BLANK
                 else True
             )
             radio.setEnabled(allowed)
@@ -508,6 +546,8 @@ class PreprocessingPage(QWidget):
             self._scope_radios[ProcessingScope.VALID_ANNOTATIONS].setChecked(True)
         elif operation is OperationType.DELETE_UNANNOTATED:
             self._scope_radios[ProcessingScope.WITHOUT_JSON].setChecked(True)
+        elif operation is OperationType.DELETE_BLANK:
+            self._scope_radios[ProcessingScope.ALL_IMAGES].setChecked(True)
         self._update_enabled()
 
     def _selected_scope(self) -> ProcessingScope:
@@ -555,6 +595,7 @@ class PreprocessingPage(QWidget):
             operation=self._operation,
             result_name=self._result_name.text(),
             source_root=self._source_root.text().strip(),
+            worker_count=self._worker_count.value(),
         )
         if self._operation is OperationType.CROP:
             return ProcessingConfig(**common, crop=CropConfig(
@@ -598,6 +639,10 @@ class PreprocessingPage(QWidget):
                 source_label=self._rename_source_label.text(),
                 target_label=self._rename_target_label.text(),
             ))
+        if self._operation is OperationType.DELETE_BLANK:
+            return ProcessingConfig(**common, blank_image=BlankImageConfig(
+                min_laplacian_area=self._blank_min_area.value(),
+            ))
         if self._operation is OperationType.CONVERSION:
             return ProcessingConfig(**common, conversion=ConversionConfig(
                 target=self._conversion_target.currentData(),
@@ -618,6 +663,7 @@ class PreprocessingPage(QWidget):
             return
         in_place = config.operation in {
             OperationType.LABEL_RENAME, OperationType.DELETE_UNANNOTATED,
+            OperationType.DELETE_BLANK,
         }
         if not in_place and not config.output_root:
             QMessageBox.warning(self, "缺少输出目录", "请手动选择输出目录。")
@@ -640,19 +686,30 @@ class PreprocessingPage(QWidget):
                     "全部 JSON 会先完成校验，是否继续？"
                 )
                 title = "确认直接修改原始 JSON"
-            else:
+            elif config.operation is OperationType.DELETE_UNANNOTATED:
                 confirmation = (
                     f"数据集：{dataset.name}\n处理根目录：{config.source_root}\n"
                     f"预计删除：{preview.selected_total} 张无 JSON 图片\n\n"
                     "此操作会在原文件夹中永久删除图片，不创建输出副本。"
-                    "执行时会再次复核 JSON 关联，是否继续？"
+                    "删除时不再复核 JSON 关联，是否继续？"
                 )
                 title = "确认永久删除无 JSON 图片"
+            else:
+                confirmation = (
+                    f"数据集：{dataset.name}\n处理根目录：{config.source_root}\n"
+                    f"预计检查：{preview.selected_total} 张图片\n"
+                    f"最小边缘连通域面积：{config.blank_image.min_laplacian_area}\n"
+                    f"并行识别线程：{config.worker_count}\n\n"
+                    "此操作使用 pcb_0915 算法识别并永久删除空白图片。"
+                    "配对的 JSON 会一并删除；取消或失败会恢复暂存文件，是否继续？"
+                )
+                title = "确认永久删除空白图片"
         else:
             confirmation = (
                 f"数据集 ID：{config.dataset_id}\n处理功能：{config.operation.value}\n"
                 f"处理根目录：{config.source_root}\n"
                 f"预计处理：{preview.selected_total} 张图片\n"
+                f"并行线程：{config.worker_count}\n"
                 f"输出根目录：{config.output_root}\n\n是否继续？"
             )
             if config.operation is OperationType.CONVERSION:
@@ -716,6 +773,17 @@ class PreprocessingPage(QWidget):
                 "请返回项目首页重新扫描数据集，以刷新文件列表和统计。",
             )
             return
+        if self._operation is OperationType.DELETE_BLANK:
+            QMessageBox.information(
+                self, "空白图片清理完成",
+                f"检查图片：{result.selected_images}\n"
+                f"保留或安全跳过：{result.skipped}\n"
+                f"识别失败：{result.failed}\n"
+                f"删除空白图片：{result.deleted_images}\n"
+                f"同步删除 JSON：{result.deleted_annotations}\n\n"
+                "请返回项目首页重新扫描数据集，以刷新文件列表和统计。",
+            )
+            return
         QMessageBox.information(
             self, "数据预处理完成",
             f"输入图片：{result.input_images}\n符合范围：{result.selected_images}\n"
@@ -731,6 +799,7 @@ class PreprocessingPage(QWidget):
     def _on_cancelled(self, result) -> None:
         if self._operation in {
             OperationType.LABEL_RENAME, OperationType.DELETE_UNANNOTATED,
+            OperationType.DELETE_BLANK,
         }:
             self._status.setText(
                 "当前状态：已取消，原始 JSON 未修改"
@@ -739,6 +808,8 @@ class PreprocessingPage(QWidget):
             )
             message = (
                 "原始 JSON 未修改。" if self._operation is OperationType.LABEL_RENAME
+                else "删除已取消，暂存图片和配对 JSON 已恢复。"
+                if self._operation is OperationType.DELETE_BLANK
                 else "删除已取消，暂存图片已恢复。"
             )
             QMessageBox.information(self, "任务已取消", message)
@@ -763,6 +834,7 @@ class PreprocessingPage(QWidget):
         output_ready = bool(
             self._operation in {
                 OperationType.LABEL_RENAME, OperationType.DELETE_UNANNOTATED,
+                OperationType.DELETE_BLANK,
             }
             or self._output.text().strip()
         )

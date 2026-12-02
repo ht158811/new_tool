@@ -5,6 +5,7 @@ import sys
 import tempfile
 import types
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -116,6 +117,45 @@ class ModelTestServiceTests(unittest.TestCase):
             self.assertEqual(progress[0].processed, 1)
             self.assertEqual(image.read_bytes(), before)
 
+    def test_can_skip_json_when_prediction_has_no_valid_targets(self) -> None:
+        class EmptyRunner(_Runner):
+            def predict(self, image_path: str, config: ModelTestConfig) -> dict[str, object]:
+                self.predict_calls += 1
+                return {"original_shape": [24, 32], "detections": []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, project, dataset, model, records = self._context(root)
+            config = replace(
+                self._config(project, dataset, model),
+                skip_empty_annotations=True,
+            )
+
+            result = ModelTestService(repository, _Cache(records), EmptyRunner()).execute(config)
+
+            self.assertFalse((root / "sample.json").exists())
+            self.assertEqual(result.generated_annotations, 0)
+            self.assertEqual(result.skipped_empty_annotations, 1)
+            self.assertEqual((result.succeeded, result.failed), (1, 0))
+
+    def test_empty_prediction_still_generates_json_by_default(self) -> None:
+        class EmptyRunner(_Runner):
+            def predict(self, image_path: str, config: ModelTestConfig) -> dict[str, object]:
+                return {"original_shape": [24, 32], "detections": []}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, project, dataset, model, records = self._context(root)
+
+            result = ModelTestService(repository, _Cache(records), EmptyRunner()).execute(
+                self._config(project, dataset, model)
+            )
+
+            annotation = json.loads((root / "sample.json").read_text(encoding="utf-8"))
+            self.assertEqual(annotation["shapes"], [])
+            self.assertEqual(result.generated_annotations, 1)
+            self.assertEqual(result.skipped_empty_annotations, 0)
+
     def test_existing_json_is_skipped_by_default(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -162,6 +202,106 @@ class ModelTestServiceTests(unittest.TestCase):
             document = json.loads((root / "sample.json").read_text(encoding="utf-8"))
             self.assertEqual(document["shapes"][0]["shape_type"], "polygon")
             self.assertEqual(len(document["shapes"][0]["points"]), 4)
+
+    def test_tiled_inference_resizes_in_memory_and_maps_boxes_to_original(self) -> None:
+        class TiledRunner(_Runner):
+            def __init__(self) -> None:
+                super().__init__()
+                self.batch_sizes: list[int] = []
+                self.source_sizes: list[tuple[int, int]] = []
+
+            def predict_batch(
+                self, sources: list[object], config: ModelTestConfig
+            ) -> list[dict[str, object]]:
+                self.batch_sizes.append(len(sources))
+                self.source_sizes.extend(source.size for source in sources)
+                return [
+                    {
+                        "original_shape": [config.image_height, config.image_width],
+                        "detections": [{
+                            "class_id": 0,
+                            "class_name": "defect",
+                            "confidence": 0.8,
+                            "box_xyxy": [4, 4, 20, 16],
+                        }],
+                    }
+                    for _ in sources
+                ]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, project, dataset, model, records = self._context(root)
+            Image.new("RGB", (101, 61), "white").save(root / "sample.jpg")
+            runner = TiledRunner()
+            config = replace(
+                self._config(project, dataset, model, batch_size=2),
+                image_width=40,
+                image_height=32,
+                tiled_inference=True,
+                tile_rows=2,
+                tile_columns=2,
+            )
+
+            result = ModelTestService(repository, _Cache(records), runner).execute(config)
+
+            document = json.loads((root / "sample.json").read_text(encoding="utf-8"))
+            self.assertEqual(runner.batch_sizes, [2, 2])
+            self.assertEqual(runner.source_sizes, [(40, 32)] * 4)
+            self.assertEqual((document["imageWidth"], document["imageHeight"]), (101, 61))
+            self.assertEqual(len(document["shapes"]), 4)
+            expected = [
+                [[5.0, 3.75], [25.0, 15.0]],
+                [[55.1, 3.75], [75.5, 15.0]],
+                [[5.0, 33.875], [25.0, 45.5]],
+                [[55.1, 33.875], [75.5, 45.5]],
+            ]
+            for shape, points in zip(document["shapes"], expected):
+                for actual_point, expected_point in zip(shape["points"], points):
+                    self.assertAlmostEqual(actual_point[0], expected_point[0])
+                    self.assertAlmostEqual(actual_point[1], expected_point[1])
+            self.assertEqual(result.generated_annotations, 1)
+            self.assertFalse(any("_r" in path.name for path in root.iterdir()))
+
+    def test_tiled_segmentation_maps_polygon_points_to_original(self) -> None:
+        class TiledSegmentationRunner(_Runner):
+            def predict_batch(
+                self, sources: list[object], config: ModelTestConfig
+            ) -> list[dict[str, object]]:
+                return [{
+                    "original_shape": [32, 40],
+                    "detections": [{
+                        "class_name": "defect",
+                        "confidence": 0.9,
+                        "box_xyxy": [4, 4, 20, 16],
+                    }],
+                    "segments": [[[4, 4], [20, 4], [20, 16], [4, 16]]],
+                } for _ in sources]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository, project, dataset, model, records = self._context(root)
+            Image.new("RGB", (100, 60), "white").save(root / "sample.jpg")
+            config = replace(
+                self._config(
+                    project, dataset, model, ModelType.YOLO_SEGMENTATION
+                ),
+                image_width=40,
+                image_height=32,
+                tiled_inference=True,
+                tile_rows=1,
+                tile_columns=2,
+            )
+
+            ModelTestService(
+                repository, _Cache(records), TiledSegmentationRunner()
+            ).execute(config)
+
+            document = json.loads((root / "sample.json").read_text(encoding="utf-8"))
+            self.assertEqual(document["shapes"][1]["shape_type"], "polygon")
+            self.assertEqual(
+                document["shapes"][1]["points"],
+                [[55.0, 7.5], [75.0, 7.5], [75.0, 30.0], [55.0, 30.0]],
+            )
 
     def test_generates_half_size_box_only_visualization_outside_dataset(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

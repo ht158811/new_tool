@@ -115,6 +115,28 @@ class ModelTestPage(QWidget):
         )
         form.addRow("批量大小（Batch）", self._batch_size)
 
+        self._tiled_inference = QCheckBox("启用内存分块推理")
+        self._tiled_inference.setToolTip(
+            "按指定行列裁剪原图，每块缩放到模型输入尺寸；裁剪图不会保存到磁盘"
+        )
+        form.addRow("图片裁剪", self._tiled_inference)
+        tile_grid = QHBoxLayout()
+        self._tile_rows = QSpinBox()
+        self._tile_rows.setRange(1, 100)
+        self._tile_rows.setValue(1)
+        self._tile_columns = QSpinBox()
+        self._tile_columns.setRange(1, 100)
+        self._tile_columns.setValue(1)
+        tile_grid.addWidget(QLabel("行"))
+        tile_grid.addWidget(self._tile_rows)
+        tile_grid.addWidget(QLabel("列"))
+        tile_grid.addWidget(self._tile_columns)
+        tile_grid.addWidget(QLabel("每块缩放到模型输入尺寸"))
+        tile_grid.addStretch()
+        form.addRow("裁剪网格", tile_grid)
+        self._tiled_inference.toggled.connect(self._tiled_inference_toggled)
+        self._tiled_inference_toggled(False)
+
         self._device = QLineEdit()
         self._device.setPlaceholderText("推荐留空自动选择；也可输入 cpu、0、0,1")
         form.addRow("运行设备", self._device)
@@ -128,6 +150,12 @@ class ModelTestPage(QWidget):
         self._overwrite_existing = QCheckBox("覆盖已有 LabelMe JSON")
         self._overwrite_existing.setToolTip("默认跳过已有 JSON；勾选后，模型结果会替换原标注")
         form.addRow("已有标注", self._overwrite_existing)
+
+        self._skip_empty_annotations = QCheckBox("未识别到目标时不生成 JSON")
+        self._skip_empty_annotations.setToolTip(
+            "勾选后，没有任何有效检测框或分割区域的图片不会新增空 LabelMe JSON"
+        )
+        form.addRow("空结果", self._skip_empty_annotations)
 
         self._generate_visualizations = QCheckBox("生成带标注框的结果图")
         self._generate_visualizations.setToolTip(
@@ -249,6 +277,10 @@ class ModelTestPage(QWidget):
         if checked:
             self._sync_visualization_output()
 
+    def _tiled_inference_toggled(self, checked: bool) -> None:
+        self._tile_rows.setEnabled(checked)
+        self._tile_columns.setEnabled(checked)
+
     def _update_start_button_text(self, generate_visualizations: bool) -> None:
         self._start.setText(
             "开始推理并生成标注及带框图片"
@@ -296,6 +328,10 @@ class ModelTestPage(QWidget):
             generate_visualizations=self._generate_visualizations.isChecked(),
             visualization_output=self._visualization_output.text().strip(),
             batch_size=self._batch_size.value(),
+            skip_empty_annotations=self._skip_empty_annotations.isChecked(),
+            tiled_inference=self._tiled_inference.isChecked(),
+            tile_rows=self._tile_rows.value(),
+            tile_columns=self._tile_columns.value(),
         )
 
     def _start_test(self) -> None:
@@ -345,6 +381,7 @@ class ModelTestPage(QWidget):
         summary = (
             f"模型测试完成：共 {result.total} 张，成功推理 {result.succeeded} 张，"
             f"生成 LabelMe JSON {result.generated_annotations} 个，"
+            f"空结果未生成 {result.skipped_empty_annotations} 个，"
             f"生成带框结果图 {result.generated_visualizations} 张，"
             f"跳过已有标注 {result.skipped_existing} 个，失败 {result.failed} 张。"
         )

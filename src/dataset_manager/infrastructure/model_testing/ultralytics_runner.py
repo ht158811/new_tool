@@ -49,16 +49,16 @@ class UltralyticsRunner:
         return self.predict_batch([image_path], config)[0]
 
     def predict_batch(
-        self, image_paths: list[str], config: ModelTestConfig
+        self, sources: list[Any], config: ModelTestConfig
     ) -> list[dict[str, Any]]:
         if self._model is None:
             raise RuntimeError("模型尚未加载")
-        if not image_paths:
+        if not sources:
             return []
         arguments: dict[str, Any] = {
-            "source": image_paths,
+            "source": sources,
             "imgsz": (config.image_height, config.image_width),
-            "batch": min(config.batch_size, len(image_paths)),
+            "batch": min(config.batch_size, len(sources)),
             "verbose": False,
             "conf": config.confidence,
             "iou": config.iou_threshold,
@@ -69,9 +69,9 @@ class UltralyticsRunner:
         if device is not None:
             arguments["device"] = device
         results = self._model.predict(**arguments)
-        if len(results) != len(image_paths):
+        if len(results) != len(sources):
             raise RuntimeError(
-                f"批量推理返回数量异常：输入 {len(image_paths)} 张，"
+                f"批量推理返回数量异常：输入 {len(sources)} 张，"
                 f"返回 {len(results)} 个结果"
             )
         return [self._result_payload(result, config.model_type) for result in results]

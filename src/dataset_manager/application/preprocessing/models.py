@@ -18,6 +18,7 @@ class OperationType(str, Enum):
     LABEL_RENAME = "label_rename"
     CONVERSION = "conversion"
     DELETE_UNANNOTATED = "delete_unannotated"
+    DELETE_BLANK = "delete_blank"
 
 
 class ConversionTarget(str, Enum):
@@ -134,6 +135,15 @@ class LabelRenameConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class BlankImageConfig:
+    min_laplacian_area: int = 100
+
+    def __post_init__(self) -> None:
+        if self.min_laplacian_area < 1 or self.min_laplacian_area > 1_000_000:
+            raise ValueError("最小边缘连通域面积必须在 1 到 1000000 之间")
+
+
+@dataclass(frozen=True, slots=True)
 class ProcessingConfig:
     project_id: str
     dataset_id: str
@@ -147,15 +157,22 @@ class ProcessingConfig:
     label_split: LabelSplitConfig | None = None
     label_rename: LabelRenameConfig | None = None
     conversion: ConversionConfig | None = None
+    blank_image: BlankImageConfig | None = None
+    worker_count: int = 4
+
+    def __post_init__(self) -> None:
+        if self.worker_count < 1 or self.worker_count > 32:
+            raise ValueError("并行线程数必须在 1 到 32 之间")
 
     def parameters(self) -> dict[str, Any]:
         selected = (
             self.crop or self.augmentation or self.label_split
-            or self.label_rename or self.conversion
+            or self.label_rename or self.conversion or self.blank_image
         )
         if selected is None:
             return {}
         data = asdict(selected)
+        data["worker_count"] = self.worker_count
         return {key: value.value if isinstance(value, Enum) else value for key, value in data.items()}
 
 
@@ -211,6 +228,7 @@ class ProcessingResult:
     generated_annotations: int = 0
     modified_shapes: int = 0
     deleted_images: int = 0
+    deleted_annotations: int = 0
     warnings: list[str] = field(default_factory=list)
     cancelled: bool = False
 

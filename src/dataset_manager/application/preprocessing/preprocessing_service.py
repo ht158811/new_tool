@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -26,6 +27,7 @@ from dataset_manager.infrastructure.preprocessing.conversion_engine import Conve
 from dataset_manager.infrastructure.preprocessing.crop_engine import CropEngine
 from dataset_manager.infrastructure.preprocessing.label_split_engine import LabelSplitEngine
 from dataset_manager.infrastructure.preprocessing.label_rename_engine import LabelRenameEngine
+from dataset_manager.infrastructure.preprocessing.pcb_blank_detector import PcbBlankDetector
 from dataset_manager.infrastructure.storage.json_store import AtomicJsonStore
 from dataset_manager.domain.models.project import Dataset
 
@@ -43,6 +45,7 @@ class PreprocessingService:
         conversion_engine: ConversionEngine | None = None,
         label_split_engine: LabelSplitEngine | None = None,
         label_rename_engine: LabelRenameEngine | None = None,
+        blank_detector: PcbBlankDetector | None = None,
         json_store: AtomicJsonStore | None = None,
         source_scanner: DatasetScanner | None = None,
     ) -> None:
@@ -53,6 +56,7 @@ class PreprocessingService:
         self._conversion = conversion_engine or ConversionEngine()
         self._label_split = label_split_engine or LabelSplitEngine()
         self._label_rename = label_rename_engine or LabelRenameEngine()
+        self._blank_detector = blank_detector or PcbBlankDetector()
         self._json_store = json_store or AtomicJsonStore()
         self._source_scanner = source_scanner
         self._record_cache_lock = threading.RLock()
@@ -104,6 +108,14 @@ class PreprocessingService:
             return self._execute_delete_unannotated_in_place(
                 source_root, records, selected_records, progress, cancelled
             )
+        if config.operation is OperationType.DELETE_BLANK:
+            if config.scope is not ProcessingScope.ALL_IMAGES:
+                raise ValueError("空白图片删除仅支持‘处理全部图片’范围")
+            if config.blank_image is None:
+                raise ValueError("缺少空白图片识别配置")
+            return self._execute_delete_blank_in_place(
+                config, source_root, records, selected_records, progress, cancelled
+            )
         selected = self._assign_output_stems(selected_records)
         if not config.output_root.strip():
             raise ValueError("必须指定输出目录")
@@ -153,6 +165,7 @@ class PreprocessingService:
                 "generated_images": result.generated_images,
                 "generated_annotations": result.generated_annotations,
                 "deleted_images": result.deleted_images,
+                "deleted_annotations": result.deleted_annotations,
                 "warnings": result.warnings,
                 "completed_at": datetime.now().astimezone().isoformat(),
                 "complete": True,
@@ -189,48 +202,72 @@ class PreprocessingService:
     def _execute_per_record(
         self, config, source_root, selected, temporary, result, progress, cancelled
     ) -> None:
-        for index, record in enumerate(selected, start=1):
+        def process(record):
             if cancelled():
-                raise _Cancelled
-            try:
-                if config.operation is OperationType.CROP:
-                    if config.crop is None:
-                        raise ValueError("缺少裁剪配置")
-                    generated_images, generated_json, extra_skipped = self._crop.process(
-                        record, str(source_root), temporary, config.crop, cancelled
-                    )
-                elif config.operation is OperationType.AUGMENTATION:
-                    if config.augmentation is None:
-                        raise ValueError("缺少增强配置")
-                    generated_images, generated_json, extra_skipped = self._augmentation.process(
-                        record, str(source_root), temporary, config.augmentation, cancelled
-                    )
-                elif config.operation is OperationType.LABEL_SPLIT:
-                    if config.label_split is None:
-                        raise ValueError("缺少标签分割配置")
-                    generated_images, generated_json, extra_skipped = self._label_split.process(
-                        record, str(source_root), temporary, config.label_split, cancelled
-                    )
-                else:
-                    raise ValueError(f"未知处理类型: {config.operation}")
-                result.succeeded += 1
-                result.generated_images += generated_images
-                result.generated_annotations += generated_json
-                result.skipped += extra_skipped
-                if record.has_json and not record.annotation_valid:
-                    result.warnings.append(
-                        f"无效 JSON 未同步处理: {Path(record.annotation_path).name}"
-                    )
-            except InterruptedError as error:
-                raise _Cancelled from error
-            except Exception as error:
-                result.failed += 1
-                result.warnings.append(
-                    f"{Path(record.image_path).name}: {type(error).__name__}: {error}"
+                raise InterruptedError("任务已取消")
+            if config.operation is OperationType.CROP:
+                if config.crop is None:
+                    raise ValueError("缺少裁剪配置")
+                output = self._crop.process(
+                    record, str(source_root), temporary, config.crop, cancelled
                 )
-            self._emit(
-                progress, len(selected), index, result, Path(record.image_path).name, "处理中"
-            )
+            elif config.operation is OperationType.AUGMENTATION:
+                if config.augmentation is None:
+                    raise ValueError("缺少增强配置")
+                output = self._augmentation.process(
+                    record, str(source_root), temporary, config.augmentation, cancelled
+                )
+            elif config.operation is OperationType.LABEL_SPLIT:
+                if config.label_split is None:
+                    raise ValueError("缺少标签分割配置")
+                output = self._label_split.process(
+                    record, str(source_root), temporary, config.label_split, cancelled
+                )
+            else:
+                raise ValueError(f"未知处理类型: {config.operation}")
+            if cancelled():
+                raise InterruptedError("任务已取消")
+            return output
+
+        worker_count = min(config.worker_count, max(1, len(selected)))
+        executor = ThreadPoolExecutor(
+            max_workers=worker_count,
+            thread_name_prefix="dataset-preprocess",
+        )
+        futures = {executor.submit(process, record): record for record in selected}
+        processed = 0
+        try:
+            for future in as_completed(futures):
+                record = futures[future]
+                if cancelled():
+                    raise _Cancelled
+                processed += 1
+                try:
+                    generated_images, generated_json, extra_skipped = future.result()
+                    result.succeeded += 1
+                    result.generated_images += generated_images
+                    result.generated_annotations += generated_json
+                    result.skipped += extra_skipped
+                    if record.has_json and not record.annotation_valid:
+                        result.warnings.append(
+                            f"无效 JSON 未同步处理: {Path(record.annotation_path).name}"
+                        )
+                except InterruptedError as error:
+                    raise _Cancelled from error
+                except Exception as error:
+                    result.failed += 1
+                    result.warnings.append(
+                        f"{Path(record.image_path).name}: {type(error).__name__}: {error}"
+                    )
+                self._emit(
+                    progress, len(selected), processed, result,
+                    Path(record.image_path).name, f"并行处理中（{worker_count} 线程）",
+                )
+        finally:
+            if cancelled():
+                for future in futures:
+                    future.cancel()
+            executor.shutdown(wait=True, cancel_futures=True)
 
     def _execute_conversion(
         self, config, dataset, source_root, source_categories,
@@ -301,7 +338,7 @@ class PreprocessingService:
     def _execute_delete_unannotated_in_place(
         self, source_root, records, selected, progress, cancelled
     ) -> ProcessingResult:
-        """Transactionally remove images that still have no colocated LabelMe JSON."""
+        """按当前扫描结果事务性删除无 JSON 图片，不再次检查 JSON。"""
         root = Path(source_root).expanduser().resolve()
         result = ProcessingResult(
             output_directory=str(root),
@@ -311,7 +348,6 @@ class PreprocessingService:
         )
         staging = Path(tempfile.mkdtemp(prefix=".dataset_manager_delete_", dir=root))
         staged: list[tuple[Path, Path]] = []
-        json_cache: dict[Path, list[Path]] = {}
         try:
             for index, record in enumerate(selected, start=1):
                 if cancelled():
@@ -323,11 +359,10 @@ class PreprocessingService:
                     not image.is_relative_to(root)
                     or not image.is_file()
                     or source_is_symlink
-                    or self._has_corresponding_json(image, json_cache)
                 ):
                     result.skipped += 1
                     result.warnings.append(
-                        f"已跳过（文件不存在、超出目录或已有 JSON）：{image.name}"
+                        f"已跳过（文件不存在、超出目录或为链接）：{image.name}"
                     )
                 else:
                     staged_path = staging / f"{index:08d}{image.suffix}"
@@ -336,7 +371,7 @@ class PreprocessingService:
                     result.succeeded += 1
                 self._emit(
                     progress, len(selected), index, result, image.name,
-                    "复核并暂存待删除图片",
+                    "暂存待删除图片",
                 )
             if cancelled():
                 raise _Cancelled
@@ -359,6 +394,165 @@ class PreprocessingService:
             shutil.rmtree(staging, ignore_errors=True)
             raise
 
+    def _execute_delete_blank_in_place(
+        self, config, source_root, records, selected, progress, cancelled
+    ) -> ProcessingResult:
+        """识别空载图片，并事务性删除图片及其配对 JSON。"""
+        root = Path(source_root).expanduser().resolve()
+        result = ProcessingResult(
+            output_directory=str(root),
+            input_images=len(records),
+            selected_images=len(selected),
+            skipped=len(records) - len(selected),
+        )
+        staging = Path(tempfile.mkdtemp(
+            prefix=".dataset_manager_blank_delete_", dir=root
+        ))
+        staged: list[tuple[Path, Path]] = []
+        staged_images = 0
+        staged_annotations = 0
+        json_cache: dict[Path, list[Path]] = {}
+
+        def inspect(record):
+            if cancelled():
+                raise InterruptedError("任务已取消")
+            source_path = Path(record.image_path).expanduser()
+            source_is_symlink = source_path.is_symlink()
+            image = source_path.resolve()
+            if (
+                not image.is_relative_to(root)
+                or not image.is_file()
+                or source_is_symlink
+            ):
+                return image, None, "文件不存在、超出目录或为链接"
+            analysis = self._blank_detector.analyze(
+                image, config.blank_image.min_laplacian_area
+            )
+            return image, analysis, None
+
+        try:
+            worker_count = min(config.worker_count, max(1, len(selected)))
+            executor = ThreadPoolExecutor(
+                max_workers=worker_count,
+                thread_name_prefix="dataset-blank-scan",
+            )
+            futures = {executor.submit(inspect, record): record for record in selected}
+            processed = 0
+            abort = False
+            try:
+                for future in as_completed(futures):
+                    if cancelled():
+                        raise _Cancelled
+                    record = futures[future]
+                    processed += 1
+                    try:
+                        image, analysis, unsafe_reason = future.result()
+                    except InterruptedError as error:
+                        raise _Cancelled from error
+                    except Exception as error:
+                        image = Path(record.image_path).expanduser().resolve()
+                        result.failed += 1
+                        result.warnings.append(
+                            f"{image.name}: {type(error).__name__}: {error}"
+                        )
+                        self._emit(
+                            progress, len(selected), processed, result, image.name,
+                            f"空白识别失败（{worker_count} 线程）",
+                        )
+                        continue
+                    if unsafe_reason is not None:
+                        result.skipped += 1
+                        result.warnings.append(
+                            f"已跳过（{unsafe_reason}）：{image.name}"
+                        )
+                        self._emit(
+                            progress, len(selected), processed, result, image.name,
+                            "复核图片路径",
+                        )
+                        continue
+                    if analysis.has_board:
+                        result.skipped += 1
+                        status = (
+                            "有效图片，保留"
+                            f"（边缘连通域={analysis.laplacian_max_area}，"
+                            f"{worker_count} 线程）"
+                        )
+                    else:
+                        annotations = self._corresponding_json_files(image, json_cache)
+                        unsafe_annotation = next((
+                            annotation for annotation in annotations
+                            if (
+                                annotation.is_symlink()
+                                or not annotation.resolve().is_relative_to(root)
+                                or not annotation.resolve().is_file()
+                            )
+                        ), None)
+                        if unsafe_annotation is not None:
+                            result.skipped += 1
+                            result.warnings.append(
+                                f"已跳过空白图（配对 JSON 不安全）：{image.name}"
+                            )
+                            self._emit(
+                                progress, len(selected), processed, result, image.name,
+                                "配对 JSON 复核失败",
+                            )
+                            continue
+                        image_stage = staging / f"{processed:08d}_image{image.suffix}"
+                        os.replace(image, image_stage)
+                        staged.append((image_stage, image))
+                        staged_images += 1
+                        for annotation_index, annotation in enumerate(
+                            annotations, start=1
+                        ):
+                            resolved_annotation = annotation.resolve()
+                            annotation_stage = staging / (
+                                f"{processed:08d}_annotation_"
+                                f"{annotation_index:03d}.json"
+                            )
+                            os.replace(resolved_annotation, annotation_stage)
+                            staged.append((annotation_stage, resolved_annotation))
+                            staged_annotations += 1
+                        result.succeeded += 1
+                        status = (
+                            "空白图片，已暂存"
+                            f"（原因={analysis.reason}，边缘连通域="
+                            f"{analysis.laplacian_max_area}，{worker_count} 线程）"
+                        )
+                    self._emit(
+                        progress, len(selected), processed, result, image.name, status
+                    )
+            except Exception:
+                abort = True
+                raise
+            finally:
+                if abort or cancelled():
+                    for future in futures:
+                        future.cancel()
+                executor.shutdown(wait=True, cancel_futures=True)
+            if cancelled():
+                raise _Cancelled
+            shutil.rmtree(staging)
+            result.deleted_images = staged_images
+            result.deleted_annotations = staged_annotations
+            self._emit(
+                progress, len(selected), len(selected), result,
+                f"删除 {staged_images} 张空白图片及 {staged_annotations} 个 JSON",
+                "原目录清理完成",
+            )
+            return result
+        except _Cancelled:
+            self._restore_staged_images(staged)
+            shutil.rmtree(staging, ignore_errors=True)
+            result.succeeded = 0
+            result.deleted_images = 0
+            result.deleted_annotations = 0
+            result.cancelled = True
+            return result
+        except Exception:
+            self._restore_staged_images(staged)
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
+
     @staticmethod
     def _restore_staged_images(staged: list[tuple[Path, Path]]) -> None:
         errors: list[str] = []
@@ -373,9 +567,9 @@ class PreprocessingService:
             raise OSError("删除回滚失败：" + "; ".join(errors))
 
     @staticmethod
-    def _has_corresponding_json(
+    def _corresponding_json_files(
         image: Path, cache: dict[Path, list[Path]]
-    ) -> bool:
+    ) -> list[Path]:
         parent = image.parent.resolve()
         annotations = cache.get(parent)
         if annotations is None:
@@ -387,9 +581,11 @@ class PreprocessingService:
                 key=lambda path: path.name.casefold(),
             )
             cache[parent] = annotations
+        matches: list[Path] = []
         for annotation in annotations:
             if annotation.stem.casefold() == image.stem.casefold():
-                return True
+                matches.append(annotation)
+                continue
             try:
                 with annotation.open("r", encoding="utf-8-sig") as stream:
                     document = json.load(stream)
@@ -398,16 +594,17 @@ class PreprocessingService:
                     continue
                 declared_path = Path(declared.replace("\\", "/"))
                 if declared_path.name.casefold() == image.name.casefold():
-                    return True
+                    matches.append(annotation)
+                    continue
                 candidate = (
                     declared_path if declared_path.is_absolute()
                     else annotation.parent / declared_path
                 )
                 if os.path.normcase(str(candidate.resolve())) == os.path.normcase(str(image)):
-                    return True
+                    matches.append(annotation)
             except (OSError, ValueError, TypeError, json.JSONDecodeError):
                 continue
-        return False
+        return matches
 
     @staticmethod
     def _assign_output_stems(records: list[ProcessingRecord]) -> list[ProcessingRecord]:
@@ -547,6 +744,7 @@ class PreprocessingService:
             OperationType.LABEL_RENAME: "LabelRename",
             OperationType.CONVERSION: "Conversion",
             OperationType.DELETE_UNANNOTATED: "DeleteUnannotated",
+            OperationType.DELETE_BLANK: "DeleteBlank",
         }[operation]
         date = datetime.now().strftime("%Y%m%d")
         for index in range(1, 10000):

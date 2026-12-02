@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+import threading
+import time
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -10,7 +12,7 @@ from pathlib import Path
 from PIL import Image
 
 from dataset_manager.application.preprocessing.models import (
-    AugmentationConfig, ConversionConfig, ConversionTarget, CropConfig,
+    AugmentationConfig, BlankImageConfig, ConversionConfig, ConversionTarget, CropConfig,
     LabelRenameConfig, LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
     ProcessingRecord, ProcessingScope,
 )
@@ -22,6 +24,7 @@ from dataset_manager.infrastructure.scanning.labelme_scanner import LabelMeDatas
 from dataset_manager.infrastructure.scanning.scan_cache import ScanCacheStore
 from dataset_manager.infrastructure.preprocessing.common import flattened_output_stem
 from dataset_manager.infrastructure.preprocessing.label_rename_engine import LabelRenameEngine
+from dataset_manager.infrastructure.preprocessing.pcb_blank_detector import BlankImageAnalysis
 from dataset_manager.infrastructure.storage.json_store import AtomicJsonStore
 from dataset_manager.infrastructure.storage.project_repository import JsonProjectRepository
 
@@ -116,6 +119,39 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual(valid.selected_total, 1)
         self.assertEqual(missing.selected_total, 1)
         self.assertEqual(all_images.selected_total, 3)
+
+    def test_per_image_preprocessing_uses_configured_threads(self) -> None:
+        class ConcurrentCrop:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.active = 0
+                self.maximum = 0
+
+            def process(self, record, source_root, output, config, cancelled):
+                del record, source_root, output, config, cancelled
+                with self.lock:
+                    self.active += 1
+                    self.maximum = max(self.maximum, self.active)
+                time.sleep(0.05)
+                with self.lock:
+                    self.active -= 1
+                return 1, 0, 0
+
+        crop = ConcurrentCrop()
+        service = PreprocessingService(
+            self.repository, self.cache, crop_engine=crop,
+            source_scanner=self.scanner,
+        )
+
+        result = service.execute(ProcessingConfig(
+            self.project_id, self.dataset_id, str(self.output),
+            ProcessingScope.ALL_IMAGES, OperationType.CROP,
+            crop=CropConfig(), worker_count=3,
+        ))
+
+        self.assertGreaterEqual(crop.maximum, 2)
+        self.assertEqual(result.succeeded, 3)
+        self.assertEqual(result.generated_images, 3)
 
     def test_source_root_defaults_to_dataset_and_can_limit_processing_to_subfolder(self) -> None:
         nested = self.source / "selected_subfolder"
@@ -630,7 +666,7 @@ class PreprocessingTests(unittest.TestCase):
             self.assertEqual(len(document["images"]), count)
             self.assertEqual(len(list((coco_root / "images" / split).rglob("*.jpg"))), count)
 
-    def test_delete_unannotated_images_in_place_and_rechecks_late_json(self) -> None:
+    def test_delete_unannotated_images_uses_scan_result_without_json_recheck(self) -> None:
         unannotated = self.source / "without.jpg"
         late_json = self.source / "manual_annotation.json"
         write_label(late_json, unannotated.name)
@@ -639,15 +675,10 @@ class PreprocessingTests(unittest.TestCase):
             ProcessingScope.WITHOUT_JSON, OperationType.DELETE_UNANNOTATED,
         )
 
-        protected = self.service.execute(config)
-        self.assertTrue(unannotated.exists())
-        self.assertEqual(protected.deleted_images, 0)
-        self.assertEqual(protected.succeeded, 0)
-
-        late_json.unlink()
         deleted = self.service.execute(config)
         self.assertFalse(unannotated.exists())
         self.assertEqual(deleted.deleted_images, 1)
+        self.assertTrue(late_json.exists())
         self.assertTrue(self.valid_image.exists())
         self.assertTrue((self.source / "invalid.jpg").exists())
 
@@ -676,6 +707,120 @@ class PreprocessingTests(unittest.TestCase):
         self.assertTrue((self.source / "without.jpg").exists())
         self.assertTrue(second.exists())
         self.assertFalse(any(self.source.glob(".dataset_manager_delete_*")))
+
+    def test_delete_blank_images_and_paired_json_in_place(self) -> None:
+        class Detector:
+            def analyze(self, image_path, min_area=100):
+                blank = Path(image_path).name in {"valid.jpg", "without.jpg"}
+                return BlankImageAnalysis(
+                    not blank,
+                    "empty_board" if blank else "board_present",
+                    None,
+                    0 if blank else min_area,
+                )
+
+        service = PreprocessingService(
+            self.repository, self.cache,
+            source_scanner=self.scanner, blank_detector=Detector(),
+        )
+        result = service.execute(ProcessingConfig(
+            self.project_id, self.dataset_id, "", ProcessingScope.ALL_IMAGES,
+            OperationType.DELETE_BLANK, blank_image=BlankImageConfig(),
+        ))
+
+        self.assertFalse(self.valid_image.exists())
+        self.assertFalse(self.valid_json.exists())
+        self.assertFalse((self.source / "without.jpg").exists())
+        self.assertTrue((self.source / "invalid.jpg").exists())
+        self.assertTrue((self.source / "invalid.json").exists())
+        self.assertEqual(result.deleted_images, 2)
+        self.assertEqual(result.deleted_annotations, 1)
+        self.assertEqual(result.skipped, 1)
+
+    def test_blank_detection_uses_configured_threads(self) -> None:
+        class ConcurrentDetector:
+            def __init__(self) -> None:
+                self.lock = threading.Lock()
+                self.active = 0
+                self.maximum = 0
+
+            def analyze(self, image_path, min_area=100):
+                del image_path
+                with self.lock:
+                    self.active += 1
+                    self.maximum = max(self.maximum, self.active)
+                time.sleep(0.05)
+                with self.lock:
+                    self.active -= 1
+                return BlankImageAnalysis(
+                    True, "board_present", None, min_area
+                )
+
+        detector = ConcurrentDetector()
+        service = PreprocessingService(
+            self.repository, self.cache,
+            source_scanner=self.scanner, blank_detector=detector,
+        )
+
+        result = service.execute(ProcessingConfig(
+            self.project_id, self.dataset_id, "", ProcessingScope.ALL_IMAGES,
+            OperationType.DELETE_BLANK, blank_image=BlankImageConfig(),
+            worker_count=3,
+        ))
+
+        self.assertGreaterEqual(detector.maximum, 2)
+        self.assertEqual(result.deleted_images, 0)
+        self.assertEqual(result.skipped, 3)
+
+    def test_delete_blank_rechecks_late_image_path_json(self) -> None:
+        class BlankDetector:
+            def analyze(self, image_path, min_area=100):
+                return BlankImageAnalysis(False, "no_pcb_region", None, 0)
+
+        late_json = self.source / "late_annotation.json"
+        write_label(late_json, "without.jpg")
+        service = PreprocessingService(
+            self.repository, self.cache,
+            source_scanner=self.scanner, blank_detector=BlankDetector(),
+        )
+        result = service.execute(ProcessingConfig(
+            self.project_id, self.dataset_id, "", ProcessingScope.ALL_IMAGES,
+            OperationType.DELETE_BLANK, blank_image=BlankImageConfig(),
+        ))
+
+        self.assertFalse(late_json.exists())
+        self.assertEqual(result.deleted_images, 3)
+        self.assertEqual(result.deleted_annotations, 3)
+
+    def test_cancel_delete_blank_restores_images_and_json(self) -> None:
+        class BlankDetector:
+            def analyze(self, image_path, min_area=100):
+                return BlankImageAnalysis(False, "empty_board", None, 0)
+
+        service = PreprocessingService(
+            self.repository, self.cache,
+            source_scanner=self.scanner, blank_detector=BlankDetector(),
+        )
+        checks = 0
+
+        def cancel_after_first_stage() -> bool:
+            nonlocal checks
+            checks += 1
+            return checks >= 2
+
+        result = service.execute(
+            ProcessingConfig(
+                self.project_id, self.dataset_id, "", ProcessingScope.ALL_IMAGES,
+                OperationType.DELETE_BLANK, blank_image=BlankImageConfig(),
+            ),
+            is_cancelled=cancel_after_first_stage,
+        )
+
+        self.assertTrue(result.cancelled)
+        self.assertTrue(self.valid_image.exists())
+        self.assertTrue(self.valid_json.exists())
+        self.assertTrue((self.source / "without.jpg").exists())
+        self.assertFalse(any(self.source.glob(".dataset_manager_blank_delete_*")))
 
     def test_coco_includes_unannotated_images_and_voc_is_parseable(self) -> None:
         raw = json.loads(self.valid_json.read_text())

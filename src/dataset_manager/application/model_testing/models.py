@@ -25,6 +25,10 @@ class ModelTestConfig:
     generate_visualizations: bool = False
     visualization_output: str = ""
     batch_size: int = 1
+    skip_empty_annotations: bool = False
+    tiled_inference: bool = False
+    tile_rows: int = 1
+    tile_columns: int = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,3 +52,4 @@ class ModelTestResult:
     failure_messages: tuple[str, ...] = ()
     generated_visualizations: int = 0
     visualization_output: str = ""
+    skipped_empty_annotations: int = 0

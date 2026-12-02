@@ -11,5 +11,5 @@ class ModelRunner(Protocol):
     def predict(self, image_path: str, config: ModelTestConfig) -> dict[str, Any]: ...
 
     def predict_batch(
-        self, image_paths: list[str], config: ModelTestConfig
+        self, sources: list[Any], config: ModelTestConfig
     ) -> list[dict[str, Any]]: ...
