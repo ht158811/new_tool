@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from dataset_manager.application.preprocessing.models import (
-    LabelRetentionMode, LabelSplitConfig, ProcessingRecord,
+    LabelDirectoryMode, LabelRetentionMode, LabelSplitConfig, ProcessingRecord,
 )
 from dataset_manager.infrastructure.preprocessing.common import (
     copy_image_exact, flattened_output_stem, load_json_copy, relative_output_path,
@@ -35,21 +35,23 @@ class LabelSplitEngine:
             raise ValueError("LabelMe JSON 缺少有效的 shapes 数组")
 
         generated_images = generated_json = skipped = 0
-        for side, enabled, retention, grouped in (
+        for side, enabled, retention, directory_mode in (
             (
                 "before", config.create_before, config.before_retention,
-                config.before_group_by_label,
+                config.before_directory_mode,
             ),
             (
                 "after", config.create_after, config.after_retention,
-                config.after_group_by_label,
+                config.after_directory_mode,
             ),
         ):
             if not enabled:
                 continue
             if is_cancelled is not None and is_cancelled():
                 raise InterruptedError("标签分割任务已取消")
-            groups = self._build_groups(raw, config.separator, retention, grouped)
+            groups = self._build_groups(
+                raw, config.separator, retention, directory_mode
+            )
             if not groups:
                 skipped += 1
                 continue
@@ -76,15 +78,19 @@ class LabelSplitEngine:
             raise ValueError("前标签输出的标签保留方式无效")
         if not isinstance(config.after_retention, LabelRetentionMode):
             raise ValueError("后标签输出的标签保留方式无效")
+        if not isinstance(config.before_directory_mode, LabelDirectoryMode):
+            raise ValueError("前标签输出的目录依据无效")
+        if not isinstance(config.after_directory_mode, LabelDirectoryMode):
+            raise ValueError("后标签输出的目录依据无效")
 
     def _build_groups(
         self,
         raw: dict[str, Any],
         separator: str,
         retention: LabelRetentionMode,
-        grouped: bool,
+        directory_mode: LabelDirectoryMode,
     ) -> list[tuple[str | None, dict[str, Any]]]:
-        selected: list[tuple[str, dict[str, Any]]] = []
+        selected: list[tuple[str | None, dict[str, Any]]] = []
         for shape in raw["shapes"]:
             if not isinstance(shape, dict) or not isinstance(shape.get("label"), str):
                 raise ValueError("shape.label 必须是字符串")
@@ -96,15 +102,21 @@ class LabelSplitEngine:
                 LabelRetentionMode.AFTER: after,
                 LabelRetentionMode.BOTH: original,
             }[retention]
-            selected.append((transformed["label"], transformed))
+            directory_label = {
+                LabelDirectoryMode.NONE: None,
+                LabelDirectoryMode.BEFORE: before,
+                LabelDirectoryMode.AFTER: after,
+            }[directory_mode]
+            selected.append((directory_label, transformed))
         if not selected:
             return []
-        if not grouped:
+        if directory_mode is LabelDirectoryMode.NONE:
             result = copy.deepcopy(raw)
             result["shapes"] = [shape for _, shape in selected]
             return [(None, result)]
         by_label: dict[str, list[dict[str, Any]]] = {}
         for label, shape in selected:
+            assert label is not None
             by_label.setdefault(label, []).append(shape)
         results: list[tuple[str | None, dict[str, Any]]] = []
         for label in sorted(by_label, key=str.casefold):

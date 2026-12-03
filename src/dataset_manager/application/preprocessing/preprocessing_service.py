@@ -23,6 +23,7 @@ from dataset_manager.application.preprocessing.processing_scope import (
     build_preview, records_from_cache, select_records,
 )
 from dataset_manager.infrastructure.preprocessing.augmentation_engine import AugmentationEngine
+from dataset_manager.infrastructure.preprocessing.annotation_crop_engine import AnnotationCropEngine
 from dataset_manager.infrastructure.preprocessing.conversion_engine import ConversionEngine
 from dataset_manager.infrastructure.preprocessing.crop_engine import CropEngine
 from dataset_manager.infrastructure.preprocessing.label_split_engine import LabelSplitEngine
@@ -41,6 +42,7 @@ class PreprocessingService:
         repository: ProjectRepository,
         cache_reader: ScanCacheReader,
         crop_engine: CropEngine | None = None,
+        annotation_crop_engine: AnnotationCropEngine | None = None,
         augmentation_engine: AugmentationEngine | None = None,
         conversion_engine: ConversionEngine | None = None,
         label_split_engine: LabelSplitEngine | None = None,
@@ -52,6 +54,7 @@ class PreprocessingService:
         self._repository = repository
         self._cache = cache_reader
         self._crop = crop_engine or CropEngine()
+        self._annotation_crop = annotation_crop_engine or AnnotationCropEngine()
         self._augmentation = augmentation_engine or AugmentationEngine()
         self._conversion = conversion_engine or ConversionEngine()
         self._label_split = label_split_engine or LabelSplitEngine()
@@ -92,7 +95,10 @@ class PreprocessingService:
             project, dataset, records, source_root
         )
         if (
-            config.operation in {OperationType.LABEL_SPLIT, OperationType.LABEL_RENAME}
+            config.operation in {
+                OperationType.ANNOTATION_CROP, OperationType.LABEL_SPLIT,
+                OperationType.LABEL_RENAME,
+            }
             and config.scope is not ProcessingScope.VALID_ANNOTATIONS
         ):
             raise ValueError("标签处理仅支持具有有效 LabelMe JSON 的图片")
@@ -210,6 +216,13 @@ class PreprocessingService:
                     raise ValueError("缺少裁剪配置")
                 output = self._crop.process(
                     record, str(source_root), temporary, config.crop, cancelled
+                )
+            elif config.operation is OperationType.ANNOTATION_CROP:
+                if config.annotation_crop is None:
+                    raise ValueError("缺少标注区域裁剪配置")
+                output = self._annotation_crop.process(
+                    record, str(source_root), temporary,
+                    config.annotation_crop, cancelled,
                 )
             elif config.operation is OperationType.AUGMENTATION:
                 if config.augmentation is None:
@@ -739,6 +752,7 @@ class PreprocessingService:
     def _next_result_directory(output_root: Path, operation: OperationType) -> Path:
         prefix = {
             OperationType.CROP: "Crop",
+            OperationType.ANNOTATION_CROP: "AnnotationCrop",
             OperationType.AUGMENTATION: "Augmentation",
             OperationType.LABEL_SPLIT: "LabelSplit",
             OperationType.LABEL_RENAME: "LabelRename",

@@ -12,8 +12,9 @@ from pathlib import Path
 from PIL import Image
 
 from dataset_manager.application.preprocessing.models import (
-    AugmentationConfig, BlankImageConfig, ConversionConfig, ConversionTarget, CropConfig,
-    LabelRenameConfig, LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
+    AnnotationCropConfig, AugmentationConfig, BlankImageConfig, ConversionConfig,
+    ConversionTarget, CropConfig, LabelDirectoryMode, LabelRenameConfig,
+    LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
     ProcessingRecord, ProcessingScope,
 )
 from dataset_manager.application.preprocessing.preprocessing_service import PreprocessingService
@@ -414,8 +415,8 @@ class PreprocessingTests(unittest.TestCase):
                 create_after=True,
                 before_retention=LabelRetentionMode.BEFORE,
                 after_retention=LabelRetentionMode.AFTER,
-                before_group_by_label=False,
-                after_group_by_label=True,
+                before_directory_mode=LabelDirectoryMode.NONE,
+                after_directory_mode=LabelDirectoryMode.AFTER,
             ),
         ))
         output = Path(result.output_directory)
@@ -448,6 +449,8 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual(manifest["parameters"]["separator"], ";")
         self.assertEqual(manifest["parameters"]["before_retention"], "before")
         self.assertEqual(manifest["parameters"]["after_retention"], "after")
+        self.assertEqual(manifest["parameters"]["before_directory_mode"], "none")
+        self.assertEqual(manifest["parameters"]["after_directory_mode"], "after")
 
     def test_label_split_outputs_have_independent_retention_modes(self) -> None:
         self.assertIs(
@@ -468,14 +471,14 @@ class PreprocessingTests(unittest.TestCase):
                 create_before=True,
                 create_after=False,
                 before_retention=LabelRetentionMode.BOTH,
-                before_group_by_label=True,
+                before_directory_mode=LabelDirectoryMode.BEFORE,
             ),
         ))
         before_root = Path(before.output_directory)
         self.assertTrue((before_root / "before").is_dir())
         self.assertFalse((before_root / "after").exists())
         before_json = next((before_root / "before").glob("*/*.json"))
-        self.assertEqual(before_json.parent.name, "car;damaged")
+        self.assertEqual(before_json.parent.name, "car")
         self.assertEqual(
             json.loads(before_json.read_text())["shapes"][0]["label"],
             "car;damaged",
@@ -488,7 +491,7 @@ class PreprocessingTests(unittest.TestCase):
                 create_before=False,
                 create_after=True,
                 after_retention=LabelRetentionMode.BEFORE,
-                after_group_by_label=True,
+                after_directory_mode=LabelDirectoryMode.AFTER,
             ),
         ))
         after_root = Path(after.output_directory)
@@ -498,12 +501,40 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual(
             json.loads(after_json.read_text())["shapes"][0]["label"], "car"
         )
-        self.assertEqual(after_json.parent.name, "car")
+        self.assertEqual(after_json.parent.name, "damaged")
 
         self.assertEqual(
             self.service._label_split._safe_folder_name('a/b:c?d'),
             "a_b_c_d",
         )
+
+    def test_annotation_crop_outputs_yolo_classification_folders(self) -> None:
+        before_image = digest(self.valid_image)
+        before_json = digest(self.valid_json)
+        result = self.service.execute(self.config(
+            OperationType.ANNOTATION_CROP,
+            annotation_crop=AnnotationCropConfig(padding=2),
+        ))
+        output = Path(result.output_directory)
+        defect = output / "defect" / "valid_001.png"
+        region = output / "region" / "valid_002.png"
+        self.assertTrue(defect.is_file())
+        self.assertTrue(region.is_file())
+        with Image.open(defect) as defect_image:
+            self.assertEqual(defect_image.size, (44, 34))
+        with Image.open(region) as region_image:
+            self.assertEqual(region_image.size, (44, 44))
+        self.assertEqual(result.generated_images, 2)
+        self.assertEqual(result.generated_annotations, 0)
+        self.assertEqual(
+            [path.relative_to(output).as_posix() for path in output.rglob("*.json")],
+            ["result_manifest.json"],
+        )
+        manifest = json.loads((output / "result_manifest.json").read_text())
+        self.assertEqual(manifest["operation"], "annotation_crop")
+        self.assertEqual(manifest["parameters"]["padding"], 2)
+        self.assertEqual(digest(self.valid_image), before_image)
+        self.assertEqual(digest(self.valid_json), before_json)
 
     def test_batch_label_rename_preserves_labelme_and_source_files(self) -> None:
         before_image = digest(self.valid_image)

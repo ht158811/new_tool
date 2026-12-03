@@ -13,6 +13,7 @@ class ProcessingScope(str, Enum):
 
 class OperationType(str, Enum):
     CROP = "crop"
+    ANNOTATION_CROP = "annotation_crop"
     AUGMENTATION = "augmentation"
     LABEL_SPLIT = "label_split"
     LABEL_RENAME = "label_rename"
@@ -33,11 +34,26 @@ class LabelRetentionMode(str, Enum):
     BOTH = "both"
 
 
+class LabelDirectoryMode(str, Enum):
+    NONE = "none"
+    BEFORE = "before"
+    AFTER = "after"
+
+
 @dataclass(frozen=True, slots=True)
 class CropConfig:
     rows: int = 2
     columns: int = 3
     keep_empty: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class AnnotationCropConfig:
+    padding: int = 0
+
+    def __post_init__(self) -> None:
+        if self.padding < 0 or self.padding > 100_000:
+            raise ValueError("标注区域外扩像素必须在 0 到 100000 之间")
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,14 +122,18 @@ class LabelSplitConfig:
     create_after: bool = True
     before_retention: LabelRetentionMode = LabelRetentionMode.BEFORE
     after_retention: LabelRetentionMode = LabelRetentionMode.AFTER
-    before_group_by_label: bool = False
-    after_group_by_label: bool = True
+    before_directory_mode: LabelDirectoryMode = LabelDirectoryMode.NONE
+    after_directory_mode: LabelDirectoryMode = LabelDirectoryMode.AFTER
 
     def __post_init__(self) -> None:
         for name in ("before_retention", "after_retention"):
             value = getattr(self, name)
             if not isinstance(value, LabelRetentionMode):
                 object.__setattr__(self, name, LabelRetentionMode(value))
+        for name in ("before_directory_mode", "after_directory_mode"):
+            value = getattr(self, name)
+            if not isinstance(value, LabelDirectoryMode):
+                object.__setattr__(self, name, LabelDirectoryMode(value))
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +173,7 @@ class ProcessingConfig:
     result_name: str | None = None
     source_root: str | None = None
     crop: CropConfig | None = None
+    annotation_crop: AnnotationCropConfig | None = None
     augmentation: AugmentationConfig | None = None
     label_split: LabelSplitConfig | None = None
     label_rename: LabelRenameConfig | None = None
@@ -166,7 +187,7 @@ class ProcessingConfig:
 
     def parameters(self) -> dict[str, Any]:
         selected = (
-            self.crop or self.augmentation or self.label_split
+            self.crop or self.annotation_crop or self.augmentation or self.label_split
             or self.label_rename or self.conversion or self.blank_image
         )
         if selected is None:

@@ -12,8 +12,9 @@ from PySide6.QtWidgets import (
 )
 
 from dataset_manager.application.preprocessing.models import (
-    AugmentationConfig, BlankImageConfig, ConversionConfig, ConversionTarget, CropConfig,
-    LabelRenameConfig, LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
+    AnnotationCropConfig, AugmentationConfig, BlankImageConfig, ConversionConfig,
+    ConversionTarget, CropConfig, LabelDirectoryMode, LabelRenameConfig,
+    LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
     ProcessingProgress, ProcessingScope,
 )
 from dataset_manager.application.preprocessing.preprocessing_service import PreprocessingService
@@ -85,7 +86,8 @@ class PreprocessingPage(QWidget):
         output_layout.addWidget(QLabel("结果目录名"), 1, 0)
         output_layout.addWidget(self._result_name, 1, 1, 1, 2)
         output_note = QLabel(
-            "裁剪/增强：图片与同名 LabelMe JSON 平铺保存；标签分割：按前后规则输出；"
+            "裁剪/增强：图片与同名 LabelMe JSON 平铺保存；标注区域裁剪：按类别目录输出"
+            "用于 YOLO 分类的图片；标签分割：按前后规则输出；"
             "格式转换：按目标格式生成目录结构。直接复制的图片保持字节级 100% 一致；"
             "裁剪和增强等必须重新编码的图片使用最高质量或无损参数保存。"
         )
@@ -127,12 +129,13 @@ class PreprocessingPage(QWidget):
         self._operation_list.setFixedHeight(54)
         for operation, text, index in (
             (OperationType.CROP, "数据裁剪", 1),
-            (OperationType.AUGMENTATION, "数据增强", 2),
-            (OperationType.LABEL_SPLIT, "标签分割", 3),
-            (OperationType.LABEL_RENAME, "批量标签重命名", 4),
-            (OperationType.CONVERSION, "格式转换", 5),
-            (OperationType.DELETE_UNANNOTATED, "删除无 JSON 图片", 6),
-            (OperationType.DELETE_BLANK, "删除空白图片", 7),
+            (OperationType.ANNOTATION_CROP, "标注区域裁剪", 2),
+            (OperationType.AUGMENTATION, "数据增强", 3),
+            (OperationType.LABEL_SPLIT, "标签分割", 4),
+            (OperationType.LABEL_RENAME, "批量标签重命名", 5),
+            (OperationType.CONVERSION, "格式转换", 6),
+            (OperationType.DELETE_UNANNOTATED, "删除无 JSON 图片", 7),
+            (OperationType.DELETE_BLANK, "删除空白图片", 8),
         ):
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, operation.value)
@@ -146,7 +149,8 @@ class PreprocessingPage(QWidget):
         thread_row.addWidget(QLabel("并行线程数"))
         self._worker_count = self._spin(1, 32, 4)
         self._worker_count.setToolTip(
-            "用于裁剪、增强、标签分割和空白图片识别；磁盘较慢时不宜设置过大"
+            "用于裁剪、标注区域裁剪、增强、标签分割和空白图片识别；"
+            "磁盘较慢时不宜设置过大"
         )
         thread_row.addWidget(self._worker_count)
         thread_row.addStretch()
@@ -160,6 +164,7 @@ class PreprocessingPage(QWidget):
         instruction.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._config_stack.addWidget(instruction)
         self._config_stack.addWidget(self._build_crop_panel())
+        self._config_stack.addWidget(self._build_annotation_crop_panel())
         self._config_stack.addWidget(self._build_augmentation_panel())
         self._config_stack.addWidget(self._build_label_split_panel())
         self._config_stack.addWidget(self._build_label_rename_panel())
@@ -298,6 +303,21 @@ class PreprocessingPage(QWidget):
         form.addRow("行数", self._crop_rows)
         form.addRow("列数", self._crop_columns)
         form.addRow("空裁剪", self._keep_empty)
+        form.addRow(explanation)
+        return panel
+
+    def _build_annotation_crop_panel(self) -> QWidget:
+        panel = QWidget()
+        form = QFormLayout(panel)
+        self._annotation_crop_padding = self._spin(0, 100_000, 0)
+        self._annotation_crop_padding.setSuffix(" px")
+        explanation = QLabel(
+            "逐个读取有效 LabelMe shape，以其外接矩形裁剪标注区域；圆形按圆心和"
+            "半径计算。结果以 PNG 无损保存到“标签名/图片”目录，可直接作为 YOLO "
+            "分类数据集的类别目录；不生成 JSON，原始图片和标注不会修改。"
+        )
+        explanation.setWordWrap(True)
+        form.addRow("标注框外扩", self._annotation_crop_padding)
         form.addRow(explanation)
         return panel
 
@@ -454,32 +474,36 @@ class PreprocessingPage(QWidget):
 
         layout.addWidget(QLabel("输出数据"), 1, 0)
         layout.addWidget(QLabel("标签保留方式"), 1, 1)
-        layout.addWidget(QLabel("按保留标签建立目录"), 1, 2)
+        layout.addWidget(QLabel("类别目录依据"), 1, 2)
 
         self._split_before = QCheckBox("生成前标签输出")
         self._split_before.setChecked(True)
         self._split_before_retention = self._retention_combo(LabelRetentionMode.BEFORE)
-        self._split_before_group = QCheckBox("目录分组")
+        self._split_before_directory = self._directory_mode_combo(
+            LabelDirectoryMode.NONE
+        )
         layout.addWidget(self._split_before, 2, 0)
         layout.addWidget(self._split_before_retention, 2, 1)
-        layout.addWidget(self._split_before_group, 2, 2)
+        layout.addWidget(self._split_before_directory, 2, 2)
 
         self._split_after = QCheckBox("生成后标签输出")
         self._split_after.setChecked(True)
         self._split_after_retention = self._retention_combo(LabelRetentionMode.AFTER)
-        self._split_after_group = QCheckBox("目录分组")
-        self._split_after_group.setChecked(True)
+        self._split_after_directory = self._directory_mode_combo(
+            LabelDirectoryMode.AFTER
+        )
         layout.addWidget(self._split_after, 3, 0)
         layout.addWidget(self._split_after_retention, 3, 1)
-        layout.addWidget(self._split_after_group, 3, 2)
+        layout.addWidget(self._split_after_directory, 3, 2)
 
         no_separator = QLabel("无分隔符标签：前后输出均保留原标签")
         layout.addWidget(no_separator, 4, 0, 1, 3)
 
         note = QLabel(
             "前、后两套输出可独立配置。例如前输出选择“前标签保留”，后输出选择“后标签保留”；"
-            "也可在任一输出中选择“前后标签同时保留”，保留原始完整标签。启用目录分组后，"
-            "按该输出实际保留的标签建目录，每份 JSON 只保留该目录对应的 shapes。"
+            "也可在任一输出中选择“前后标签同时保留”，保留原始完整标签。类别目录依据"
+            "可独立选择前标签、后标签或空；选择空时不建立类别子目录。建立目录时，每份"
+            "JSON 只保留该目录对应的 shapes。"
         )
         note.setWordWrap(True)
         layout.addWidget(note, 5, 0, 1, 3)
@@ -491,6 +515,15 @@ class PreprocessingPage(QWidget):
         combo.addItem("前标签保留", LabelRetentionMode.BEFORE)
         combo.addItem("后标签保留", LabelRetentionMode.AFTER)
         combo.addItem("前后标签同时保留", LabelRetentionMode.BOTH)
+        combo.setCurrentIndex(combo.findData(default))
+        return combo
+
+    @staticmethod
+    def _directory_mode_combo(default: LabelDirectoryMode) -> QComboBox:
+        combo = QComboBox()
+        combo.addItem("空（不建立类别目录）", LabelDirectoryMode.NONE)
+        combo.addItem("前标签", LabelDirectoryMode.BEFORE)
+        combo.addItem("后标签", LabelDirectoryMode.AFTER)
         combo.setCurrentIndex(combo.findData(default))
         return combo
 
@@ -530,7 +563,8 @@ class PreprocessingPage(QWidget):
             if in_place else "必须选择原始数据集之外的输出目录"
         )
         label_operation = operation in {
-            OperationType.LABEL_SPLIT, OperationType.LABEL_RENAME,
+            OperationType.ANNOTATION_CROP, OperationType.LABEL_SPLIT,
+            OperationType.LABEL_RENAME,
         }
         for scope, radio in self._scope_radios.items():
             allowed = (
@@ -603,6 +637,10 @@ class PreprocessingPage(QWidget):
                 columns=self._crop_columns.value(),
                 keep_empty=self._keep_empty.isChecked(),
             ))
+        if self._operation is OperationType.ANNOTATION_CROP:
+            return ProcessingConfig(**common, annotation_crop=AnnotationCropConfig(
+                padding=self._annotation_crop_padding.value(),
+            ))
         if self._operation is OperationType.AUGMENTATION:
             values = {
                 key: spin.value() if check.isChecked() else None
@@ -631,8 +669,12 @@ class PreprocessingPage(QWidget):
                 after_retention=LabelRetentionMode(
                     self._split_after_retention.currentData()
                 ),
-                before_group_by_label=self._split_before_group.isChecked(),
-                after_group_by_label=self._split_after_group.isChecked(),
+                before_directory_mode=LabelDirectoryMode(
+                    self._split_before_directory.currentData()
+                ),
+                after_directory_mode=LabelDirectoryMode(
+                    self._split_after_directory.currentData()
+                ),
             ))
         if self._operation is OperationType.LABEL_RENAME:
             return ProcessingConfig(**common, label_rename=LabelRenameConfig(
