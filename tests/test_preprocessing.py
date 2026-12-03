@@ -13,7 +13,7 @@ from PIL import Image
 
 from dataset_manager.application.preprocessing.models import (
     AnnotationCropConfig, AugmentationConfig, BlankImageConfig, ConversionConfig,
-    ConversionTarget, CropConfig, LabelDirectoryMode, LabelRenameConfig,
+    ConversionTarget, CropConfig, DatasetSplitConfig, LabelDirectoryMode, LabelRenameConfig,
     LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
     ProcessingRecord, ProcessingScope,
 )
@@ -189,11 +189,16 @@ class PreprocessingTests(unittest.TestCase):
 
         outside = self.base / "not_sibling" / "outside"
         outside.mkdir(parents=True)
-        with self.assertRaises(ValueError):
-            self.service.preview(
-                self.project_id, self.dataset_id,
-                ProcessingScope.ALL_IMAGES, str(outside),
-            )
+        outside_image = outside / "outside.jpg"
+        outside_json = outside / "outside.json"
+        Image.new("RGB", (100, 80), (7, 8, 9)).save(outside_image)
+        write_label(outside_json, outside_image.name)
+        outside_preview = self.service.preview(
+            self.project_id, self.dataset_id,
+            ProcessingScope.VALID_ANNOTATIONS, str(outside),
+        )
+        self.assertEqual(outside_preview.total_images, 1)
+        self.assertEqual(outside_preview.valid_json, 1)
 
     def test_source_root_can_use_sibling_directory_with_temporary_scan(self) -> None:
         sibling = self.base / "sibling_source"
@@ -537,6 +542,102 @@ class PreprocessingTests(unittest.TestCase):
         self.assertEqual(manifest["parameters"]["padding"], 2)
         self.assertEqual(digest(self.valid_image), before_image)
         self.assertEqual(digest(self.valid_json), before_json)
+
+    def test_annotation_crop_prefers_explicit_output_directory(self) -> None:
+        result = self.service.execute(self.config(
+            OperationType.ANNOTATION_CROP,
+            annotation_crop=AnnotationCropConfig(),
+        ))
+        output = Path(result.output_directory)
+        self.assertEqual(output.parent.resolve(), self.output.resolve())
+        self.assertNotEqual(output.parent.resolve(), self.source.resolve())
+        self.assertTrue((output / "defect" / "valid_001.png").is_file())
+
+    def test_annotation_crop_preserves_source_hierarchy_before_class_folder(self) -> None:
+        nested = self.source / "pcb" / "session" / "ng" / "camera_07"
+        nested.mkdir(parents=True)
+        image = nested / "sample.jpg"
+        annotation = nested / "sample.json"
+        Image.new("RGB", (100, 80), (12, 34, 56)).save(image)
+        write_label(annotation, image.name)
+        ScanService(
+            self.repository, self.scanner, self.cache
+        ).refresh_dataset(self.project_id, self.dataset_id)
+
+        result = self.service.execute(self.config(
+            OperationType.ANNOTATION_CROP,
+            annotation_crop=AnnotationCropConfig(),
+        ))
+        output = Path(result.output_directory)
+        leaf = output / "pcb" / "session" / "ng" / "camera_07"
+        self.assertTrue((leaf / "defect" / "sample_001.png").is_file())
+        self.assertTrue((leaf / "region" / "sample_002.png").is_file())
+        self.assertFalse((output / "defect" / "sample_001.png").exists())
+
+    def test_dataset_split_preserves_hierarchy_and_optional_json(self) -> None:
+        nested = self.source / "pcb" / "session" / "camera_07"
+        nested.mkdir(parents=True)
+        nested_image = nested / "nested.jpg"
+        nested_json = nested / "nested.json"
+        Image.new("RGB", (100, 80), (9, 8, 7)).save(nested_image)
+        write_label(nested_json, nested_image.name)
+        ScanService(
+            self.repository, self.scanner, self.cache
+        ).refresh_dataset(self.project_id, self.dataset_id)
+        source_digests = {
+            path.relative_to(self.source).as_posix(): digest(path)
+            for path in self.source.rglob("*") if path.is_file()
+        }
+
+        config = DatasetSplitConfig(
+            train_ratio=0.5, validation_ratio=0.25, test_ratio=0.25,
+            random_seed=7,
+        )
+        result = self.service.execute(ProcessingConfig(
+            self.project_id, self.dataset_id, str(self.output),
+            ProcessingScope.ALL_IMAGES, OperationType.DATASET_SPLIT,
+            dataset_split=config, worker_count=3,
+        ))
+        output = Path(result.output_directory)
+        output_images = [
+            path for split in ("train", "val", "test")
+            for path in (output / split).rglob("*.jpg")
+        ]
+        self.assertEqual(len(output_images), 4)
+        self.assertEqual(result.generated_images, 4)
+        self.assertEqual(result.generated_annotations, 3)
+        self.assertTrue(any(
+            path.relative_to(output).as_posix().endswith(
+                "pcb/session/camera_07/nested.jpg"
+            )
+            for path in output_images
+        ))
+        for copied in output_images:
+            relative = Path(*copied.relative_to(output).parts[1:]).as_posix()
+            self.assertEqual(digest(copied), source_digests[relative])
+            source_json_key = str(Path(relative).with_suffix(".json")).replace("\\", "/")
+            copied_json = copied.with_suffix(".json")
+            self.assertEqual(copied_json.exists(), source_json_key in source_digests)
+            if copied_json.exists():
+                self.assertEqual(digest(copied_json), source_digests[source_json_key])
+        self.assertEqual(
+            {path.name for path in output_images},
+            {"valid.jpg", "without.jpg", "invalid.jpg", "nested.jpg"},
+        )
+        self.assertEqual(
+            {path.name for path in self.source.rglob("*.jpg")},
+            {"valid.jpg", "without.jpg", "invalid.jpg", "nested.jpg"},
+        )
+
+    def test_dataset_split_requires_all_images_and_100_percent_ratio(self) -> None:
+        with self.assertRaises(ValueError):
+            DatasetSplitConfig(0.8, 0.2, 0.1)
+        with self.assertRaisesRegex(ValueError, "全部图片"):
+            self.service.execute(ProcessingConfig(
+                self.project_id, self.dataset_id, str(self.output),
+                ProcessingScope.VALID_ANNOTATIONS, OperationType.DATASET_SPLIT,
+                dataset_split=DatasetSplitConfig(),
+            ))
 
     def test_batch_label_rename_preserves_labelme_and_source_files(self) -> None:
         before_image = digest(self.valid_image)

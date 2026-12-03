@@ -26,6 +26,7 @@ from dataset_manager.infrastructure.preprocessing.augmentation_engine import Aug
 from dataset_manager.infrastructure.preprocessing.annotation_crop_engine import AnnotationCropEngine
 from dataset_manager.infrastructure.preprocessing.conversion_engine import ConversionEngine
 from dataset_manager.infrastructure.preprocessing.crop_engine import CropEngine
+from dataset_manager.infrastructure.preprocessing.dataset_split_engine import DatasetSplitEngine
 from dataset_manager.infrastructure.preprocessing.label_split_engine import LabelSplitEngine
 from dataset_manager.infrastructure.preprocessing.label_rename_engine import LabelRenameEngine
 from dataset_manager.infrastructure.preprocessing.pcb_blank_detector import PcbBlankDetector
@@ -43,6 +44,7 @@ class PreprocessingService:
         cache_reader: ScanCacheReader,
         crop_engine: CropEngine | None = None,
         annotation_crop_engine: AnnotationCropEngine | None = None,
+        dataset_split_engine: DatasetSplitEngine | None = None,
         augmentation_engine: AugmentationEngine | None = None,
         conversion_engine: ConversionEngine | None = None,
         label_split_engine: LabelSplitEngine | None = None,
@@ -55,6 +57,7 @@ class PreprocessingService:
         self._cache = cache_reader
         self._crop = crop_engine or CropEngine()
         self._annotation_crop = annotation_crop_engine or AnnotationCropEngine()
+        self._dataset_split = dataset_split_engine or DatasetSplitEngine()
         self._augmentation = augmentation_engine or AugmentationEngine()
         self._conversion = conversion_engine or ConversionEngine()
         self._label_split = label_split_engine or LabelSplitEngine()
@@ -104,6 +107,11 @@ class PreprocessingService:
             raise ValueError("标签处理仅支持具有有效 LabelMe JSON 的图片")
         selected_records = select_records(records, config.scope)
         cancelled = is_cancelled or (lambda: False)
+        if (
+            config.operation is OperationType.DATASET_SPLIT
+            and config.scope is not ProcessingScope.ALL_IMAGES
+        ):
+            raise ValueError("数据集比例划分必须处理全部图片，包括无 JSON 图片")
         if config.operation is OperationType.LABEL_RENAME:
             return self._execute_label_rename_in_place(
                 config, source_root, records, selected_records, progress, cancelled
@@ -124,9 +132,15 @@ class PreprocessingService:
             )
         selected = self._assign_output_stems(selected_records)
         if config.operation is OperationType.ANNOTATION_CROP:
-            # Classification crops are intentionally generated under the selected
-            # source root. The original images/JSON are never overwritten.
-            output_root = source_root.resolve()
+            # An explicit output directory takes priority. Leaving it blank keeps
+            # the convenient source-root behavior without overwriting source files.
+            output_root = (
+                self._validate_output(
+                    Path(config.output_root), Path(dataset.root_path), source_root
+                )
+                if config.output_root.strip()
+                else source_root.resolve()
+            )
         else:
             if not config.output_root.strip():
                 raise ValueError("必须指定输出目录")
@@ -148,6 +162,11 @@ class PreprocessingService:
             if config.operation is OperationType.CONVERSION:
                 self._execute_conversion(
                     config, dataset, source_root, source_categories, selected, temporary,
+                    result, progress, cancelled,
+                )
+            elif config.operation is OperationType.DATASET_SPLIT:
+                self._execute_dataset_split(
+                    config, source_root, selected, temporary,
                     result, progress, cancelled,
                 )
             else:
@@ -317,6 +336,55 @@ class PreprocessingService:
         result.succeeded = len(selected)
         result.warnings.extend(warnings)
         self._emit(progress, len(selected), len(selected), result, "格式转换", "处理中")
+
+    def _execute_dataset_split(
+        self, config, source_root, selected, temporary, result, progress, cancelled
+    ) -> None:
+        if config.dataset_split is None:
+            raise ValueError("缺少数据集比例划分配置")
+        assignments = self._dataset_split.assign(selected, config.dataset_split)
+
+        def process(split_record):
+            split, record = split_record
+            copied_images, copied_json = self._dataset_split.copy_record(
+                split, record, str(source_root), temporary, cancelled
+            )
+            return split, record, copied_images, copied_json
+
+        worker_count = min(config.worker_count, max(1, len(assignments)))
+        with ThreadPoolExecutor(
+            max_workers=worker_count, thread_name_prefix="dataset-split"
+        ) as executor:
+            futures = {
+                executor.submit(process, assignment): assignment
+                for assignment in assignments
+            }
+            processed = 0
+            for future in as_completed(futures):
+                if cancelled():
+                    for pending in futures:
+                        pending.cancel()
+                    raise _Cancelled
+                split, record = futures[future]
+                processed += 1
+                try:
+                    _, _, copied_images, copied_json = future.result()
+                    result.succeeded += 1
+                    result.generated_images += copied_images
+                    result.generated_annotations += copied_json
+                except InterruptedError as error:
+                    raise _Cancelled from error
+                except Exception as error:
+                    result.failed += 1
+                    result.warnings.append(
+                        f"{Path(record.image_path).name}: "
+                        f"{type(error).__name__}: {error}"
+                    )
+                self._emit(
+                    progress, len(assignments), processed, result,
+                    f"{split}/{Path(record.image_path).name}",
+                    f"并行复制中（{worker_count} 线程）",
+                )
 
     def _execute_label_rename_in_place(
         self, config, source_root, records, selected, progress, cancelled
@@ -679,7 +747,7 @@ class PreprocessingService:
                     list(candidate.scan_summary.categories),
                 )
         if self._source_scanner is None:
-            raise ValueError("同级目录需要临时扫描，但当前未配置目录扫描器")
+            raise ValueError("所选外部目录需要临时扫描，但当前未配置目录扫描器")
         key = (
             os.path.normcase(str(selected)),
             selected.stat().st_mtime_ns,
@@ -710,14 +778,9 @@ class PreprocessingService:
             if source_root is not None and source_root.strip()
             else dataset_path
         )
-        dataset = dataset_path.resolve()
         selected = selected_path.resolve()
         if not selected.is_dir():
             raise ValueError(f"处理根目录不存在或不是文件夹：{selected_path}")
-        is_dataset_path = selected == dataset or selected.is_relative_to(dataset)
-        is_sibling = selected.parent == dataset.parent
-        if not is_dataset_path and not is_sibling:
-            raise ValueError("处理根目录只能选择数据集根目录、其子目录或同级目录")
         return selected_path
 
     @staticmethod
@@ -758,6 +821,7 @@ class PreprocessingService:
         prefix = {
             OperationType.CROP: "Crop",
             OperationType.ANNOTATION_CROP: "AnnotationCrop",
+            OperationType.DATASET_SPLIT: "DatasetSplit",
             OperationType.AUGMENTATION: "Augmentation",
             OperationType.LABEL_SPLIT: "LabelSplit",
             OperationType.LABEL_RENAME: "LabelRename",

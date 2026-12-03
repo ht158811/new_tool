@@ -14,6 +14,7 @@ class ProcessingScope(str, Enum):
 class OperationType(str, Enum):
     CROP = "crop"
     ANNOTATION_CROP = "annotation_crop"
+    DATASET_SPLIT = "dataset_split"
     AUGMENTATION = "augmentation"
     LABEL_SPLIT = "label_split"
     LABEL_RENAME = "label_rename"
@@ -54,6 +55,25 @@ class AnnotationCropConfig:
     def __post_init__(self) -> None:
         if self.padding < 0 or self.padding > 100_000:
             raise ValueError("标注区域外扩像素必须在 0 到 100000 之间")
+
+
+@dataclass(frozen=True, slots=True)
+class DatasetSplitConfig:
+    train_ratio: float = 0.8
+    validation_ratio: float = 0.1
+    test_ratio: float = 0.1
+    random_seed: int = 42
+
+    def __post_init__(self) -> None:
+        ratios = (self.train_ratio, self.validation_ratio, self.test_ratio)
+        if any(value < 0.0 or value > 1.0 for value in ratios):
+            raise ValueError("训练集、验证集和测试集比例必须在 0% 到 100% 之间")
+        if abs(sum(ratios) - 1.0) > 1e-9:
+            raise ValueError("训练集、验证集和测试集比例之和必须等于 100%")
+        if self.train_ratio <= 0.0:
+            raise ValueError("训练集比例必须大于 0%")
+        if self.random_seed < 0:
+            raise ValueError("随机种子不能小于 0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +194,7 @@ class ProcessingConfig:
     source_root: str | None = None
     crop: CropConfig | None = None
     annotation_crop: AnnotationCropConfig | None = None
+    dataset_split: DatasetSplitConfig | None = None
     augmentation: AugmentationConfig | None = None
     label_split: LabelSplitConfig | None = None
     label_rename: LabelRenameConfig | None = None
@@ -187,7 +208,8 @@ class ProcessingConfig:
 
     def parameters(self) -> dict[str, Any]:
         selected = (
-            self.crop or self.annotation_crop or self.augmentation or self.label_split
+            self.crop or self.annotation_crop or self.dataset_split
+            or self.augmentation or self.label_split
             or self.label_rename or self.conversion or self.blank_image
         )
         if selected is None:

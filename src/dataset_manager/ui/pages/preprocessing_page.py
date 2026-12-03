@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 
 from dataset_manager.application.preprocessing.models import (
     AnnotationCropConfig, AugmentationConfig, BlankImageConfig, ConversionConfig,
-    ConversionTarget, CropConfig, LabelDirectoryMode, LabelRenameConfig,
+    ConversionTarget, CropConfig, DatasetSplitConfig, LabelDirectoryMode, LabelRenameConfig,
     LabelRetentionMode, LabelSplitConfig, OperationType, ProcessingConfig,
     ProcessingProgress, ProcessingScope,
 )
@@ -56,7 +56,9 @@ class PreprocessingPage(QWidget):
         self._dataset_info.setWordWrap(True)
         dataset_grid.addWidget(self._dataset_info, 0, 0, 1, 4)
         self._source_root = QLineEdit()
-        self._source_root.setPlaceholderText("默认使用数据集根目录，也可浏览选择其子目录")
+        self._source_root.setPlaceholderText(
+            "默认使用数据集根目录，也可浏览选择任意可访问目录"
+        )
         self._source_root.editingFinished.connect(self._source_root_changed)
         self._source_browse = QPushButton("浏览…")
         self._source_browse.clicked.connect(self._browse_source_root)
@@ -87,7 +89,8 @@ class PreprocessingPage(QWidget):
         output_layout.addWidget(self._result_name, 1, 1, 1, 2)
         output_note = QLabel(
             "裁剪/增强：图片与同名 LabelMe JSON 平铺保存；标注区域裁剪：按类别目录输出"
-            "用于 YOLO 分类的图片；标签分割：按前后规则输出；"
+            "用于 YOLO 分类的图片；比例划分：按 train/val/test 保留原目录复制；"
+            "标签分割：按前后规则输出；"
             "格式转换：按目标格式生成目录结构。直接复制的图片保持字节级 100% 一致；"
             "裁剪和增强等必须重新编码的图片使用最高质量或无损参数保存。"
         )
@@ -130,12 +133,13 @@ class PreprocessingPage(QWidget):
         for operation, text, index in (
             (OperationType.CROP, "数据裁剪", 1),
             (OperationType.ANNOTATION_CROP, "标注区域裁剪", 2),
-            (OperationType.AUGMENTATION, "数据增强", 3),
-            (OperationType.LABEL_SPLIT, "标签分割", 4),
-            (OperationType.LABEL_RENAME, "批量标签重命名", 5),
-            (OperationType.CONVERSION, "格式转换", 6),
-            (OperationType.DELETE_UNANNOTATED, "删除无 JSON 图片", 7),
-            (OperationType.DELETE_BLANK, "删除空白图片", 8),
+            (OperationType.DATASET_SPLIT, "数据集比例划分", 3),
+            (OperationType.AUGMENTATION, "数据增强", 4),
+            (OperationType.LABEL_SPLIT, "标签分割", 5),
+            (OperationType.LABEL_RENAME, "批量标签重命名", 6),
+            (OperationType.CONVERSION, "格式转换", 7),
+            (OperationType.DELETE_UNANNOTATED, "删除无 JSON 图片", 8),
+            (OperationType.DELETE_BLANK, "删除空白图片", 9),
         ):
             item = QListWidgetItem(text)
             item.setData(Qt.ItemDataRole.UserRole, operation.value)
@@ -149,7 +153,7 @@ class PreprocessingPage(QWidget):
         thread_row.addWidget(QLabel("并行线程数"))
         self._worker_count = self._spin(1, 32, 4)
         self._worker_count.setToolTip(
-            "用于裁剪、标注区域裁剪、增强、标签分割和空白图片识别；"
+            "用于裁剪、标注区域裁剪、比例划分、增强、标签分割和空白图片识别；"
             "磁盘较慢时不宜设置过大"
         )
         thread_row.addWidget(self._worker_count)
@@ -165,6 +169,7 @@ class PreprocessingPage(QWidget):
         self._config_stack.addWidget(instruction)
         self._config_stack.addWidget(self._build_crop_panel())
         self._config_stack.addWidget(self._build_annotation_crop_panel())
+        self._config_stack.addWidget(self._build_dataset_split_panel())
         self._config_stack.addWidget(self._build_augmentation_panel())
         self._config_stack.addWidget(self._build_label_split_panel())
         self._config_stack.addWidget(self._build_label_rename_panel())
@@ -265,18 +270,6 @@ class PreprocessingPage(QWidget):
         if not selected:
             return
         resolved = Path(selected).resolve()
-        default = Path(self._default_source_root).resolve() if self._default_source_root else None
-        is_dataset_path = (
-            default is not None
-            and (resolved == default or resolved.is_relative_to(default))
-        )
-        is_sibling = default is not None and resolved.parent == default.parent
-        if not is_dataset_path and not is_sibling:
-            QMessageBox.warning(
-                self, "目录范围无效",
-                "只能选择当前数据集根目录、其子目录或同级目录。",
-            )
-            return
         self._source_root.setText(str(resolved))
         self._source_root_changed()
 
@@ -313,13 +306,59 @@ class PreprocessingPage(QWidget):
         self._annotation_crop_padding.setSuffix(" px")
         explanation = QLabel(
             "逐个读取有效 LabelMe shape，以其外接矩形裁剪标注区域；圆形按圆心和"
-            "半径计算。结果以 PNG 无损保存到“标签名/图片”目录，可直接作为 YOLO "
-            "分类数据集的类别目录；不生成 JSON，原始图片和标注不会修改。"
+            "半径计算。结果完整保留原文件目录层级，并在原图片所在的最下层目录中"
+            "建立“标签名/图片”目录；图片以 PNG 无损保存，不生成 JSON，原始图片和"
+            "标注不会修改。"
         )
         explanation.setWordWrap(True)
         form.addRow("标注框外扩", self._annotation_crop_padding)
         form.addRow(explanation)
         return panel
+
+    def _build_dataset_split_panel(self) -> QWidget:
+        panel = QWidget()
+        form = QFormLayout(panel)
+        self._dataset_split_train = QDoubleSpinBox()
+        self._dataset_split_validation = QDoubleSpinBox()
+        self._dataset_split_test = QDoubleSpinBox()
+        self._dataset_split_total = QLabel()
+        for spin, value in (
+            (self._dataset_split_train, 80.0),
+            (self._dataset_split_validation, 10.0),
+            (self._dataset_split_test, 10.0),
+        ):
+            spin.setRange(0.0, 100.0)
+            spin.setDecimals(2)
+            spin.setSuffix(" %")
+            spin.setValue(value)
+            spin.valueChanged.connect(self._update_dataset_split_total)
+        self._dataset_split_seed = self._spin(0, 2_147_483_647, 42)
+        form.addRow("训练集比例", self._dataset_split_train)
+        form.addRow("验证集比例", self._dataset_split_validation)
+        form.addRow("测试集比例", self._dataset_split_test)
+        form.addRow("随机种子", self._dataset_split_seed)
+        form.addRow("比例合计", self._dataset_split_total)
+        note = QLabel(
+            "按图片随机且可复现地划分为 train、val、test。每个分组内部完整保留"
+            "所选根目录的原文件层级；有配对 JSON 时原样复制，没有 JSON 的图片也"
+            "正常参与。源目录不会修改，图片不重新编码。"
+        )
+        note.setWordWrap(True)
+        form.addRow(note)
+        self._update_dataset_split_total()
+        return panel
+
+    def _update_dataset_split_total(self) -> None:
+        total = (
+            self._dataset_split_train.value()
+            + self._dataset_split_validation.value()
+            + self._dataset_split_test.value()
+        )
+        valid = abs(total - 100.0) < 0.001 and self._dataset_split_train.value() > 0
+        self._dataset_split_total.setText(f"{total:.2f}%")
+        self._dataset_split_total.setStyleSheet(
+            f"color: {'#2e7d32' if valid else '#c62828'}; font-weight: 600;"
+        )
 
     def _build_augmentation_panel(self) -> QWidget:
         panel = QWidget()
@@ -557,16 +596,18 @@ class PreprocessingPage(QWidget):
             if in_place else "输出目录（强制）"
         )
         if source_output:
-            self._output_box.setTitle("输出目录（自动使用当前处理根目录）")
-        self._output.setEnabled(not in_place and not source_output)
-        self._output_browse.setEnabled(not in_place and not source_output)
+            self._output_box.setTitle("输出目录（可选；留空使用当前处理根目录）")
+        self._output.setEnabled(not in_place)
+        self._output_browse.setEnabled(not in_place)
         self._result_name.setEnabled(not in_place)
         self._output.setPlaceholderText(
             "当前功能直接操作原数据"
             if in_place else "必须选择原始数据集之外的输出目录"
         )
         if source_output:
-            self._output.setPlaceholderText("自动在当前处理根目录中生成分类裁剪结果")
+            self._output.setPlaceholderText(
+                "可选择输出目录；留空时在当前处理根目录中生成分类裁剪结果"
+            )
         label_operation = operation in {
             OperationType.ANNOTATION_CROP, OperationType.LABEL_SPLIT,
             OperationType.LABEL_RENAME,
@@ -577,7 +618,9 @@ class PreprocessingPage(QWidget):
                 else scope is ProcessingScope.WITHOUT_JSON
                 if operation is OperationType.DELETE_UNANNOTATED
                 else scope is ProcessingScope.ALL_IMAGES
-                if operation is OperationType.DELETE_BLANK
+                if operation in {
+                    OperationType.DELETE_BLANK, OperationType.DATASET_SPLIT,
+                }
                 else True
             )
             radio.setEnabled(allowed)
@@ -586,6 +629,8 @@ class PreprocessingPage(QWidget):
         elif operation is OperationType.DELETE_UNANNOTATED:
             self._scope_radios[ProcessingScope.WITHOUT_JSON].setChecked(True)
         elif operation is OperationType.DELETE_BLANK:
+            self._scope_radios[ProcessingScope.ALL_IMAGES].setChecked(True)
+        elif operation is OperationType.DATASET_SPLIT:
             self._scope_radios[ProcessingScope.ALL_IMAGES].setChecked(True)
         self._update_enabled()
 
@@ -645,6 +690,13 @@ class PreprocessingPage(QWidget):
         if self._operation is OperationType.ANNOTATION_CROP:
             return ProcessingConfig(**common, annotation_crop=AnnotationCropConfig(
                 padding=self._annotation_crop_padding.value(),
+            ))
+        if self._operation is OperationType.DATASET_SPLIT:
+            return ProcessingConfig(**common, dataset_split=DatasetSplitConfig(
+                train_ratio=self._dataset_split_train.value() / 100.0,
+                validation_ratio=self._dataset_split_validation.value() / 100.0,
+                test_ratio=self._dataset_split_test.value() / 100.0,
+                random_seed=self._dataset_split_seed.value(),
             ))
         if self._operation is OperationType.AUGMENTATION:
             values = {
@@ -753,14 +805,23 @@ class PreprocessingPage(QWidget):
                 )
                 title = "确认永久删除空白图片"
         elif source_output:
+            destination = (
+                config.output_root.strip() or config.source_root or "当前数据集根目录"
+            )
+            destination_note = (
+                "裁剪结果将在指定输出目录下新建独立结果文件夹"
+                if config.output_root.strip()
+                else "裁剪结果将在当前处理根目录下新建独立结果文件夹"
+            )
             confirmation = (
                 f"数据集 ID：{config.dataset_id}\n处理功能：标注区域裁剪\n"
                 f"处理根目录：{config.source_root}\n"
+                f"结果位置：{destination}\n"
                 f"预计处理：{preview.selected_total} 张图片\n"
                 f"标注框外扩：{config.annotation_crop.padding} px\n"
                 f"并行线程：{config.worker_count}\n\n"
-                "裁剪结果将直接在当前处理根目录下新建独立结果文件夹，按标签建立"
-                "类别目录；原始图片和 JSON 不会被覆盖。是否继续？"
+                f"{destination_note}，完整保留原文件目录层级，并在图片所在的最下层"
+                "目录按标签建立类别目录；原始图片和 JSON 不会被覆盖。是否继续？"
             )
             title = "确认在原数据目录生成分类裁剪结果"
         else:
@@ -781,6 +842,16 @@ class PreprocessingPage(QWidget):
                     f"\n训练/验证/测试：{train_ratio:.1%} / "
                     f"{config.conversion.validation_ratio:.1%} / "
                     f"{config.conversion.test_ratio:.1%}\n\n是否继续？",
+                )
+            elif config.operation is OperationType.DATASET_SPLIT:
+                confirmation = confirmation.replace(
+                    "\n\n是否继续？",
+                    f"\n训练/验证/测试："
+                    f"{config.dataset_split.train_ratio:.2%} / "
+                    f"{config.dataset_split.validation_ratio:.2%} / "
+                    f"{config.dataset_split.test_ratio:.2%}\n"
+                    f"随机种子：{config.dataset_split.random_seed}"
+                    "\n\n是否继续？",
                 )
             title = "确认开始预处理"
         answer = QMessageBox.question(

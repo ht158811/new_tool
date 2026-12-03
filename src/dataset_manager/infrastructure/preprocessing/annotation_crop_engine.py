@@ -12,7 +12,7 @@ from dataset_manager.application.preprocessing.models import (
     AnnotationCropConfig, ProcessingRecord,
 )
 from dataset_manager.infrastructure.preprocessing.common import (
-    flattened_output_stem, load_json_copy, save_image,
+    load_json_copy, relative_output_path, save_image,
 )
 
 
@@ -34,9 +34,8 @@ class AnnotationCropEngine:
         if not isinstance(shapes, list):
             raise ValueError("LabelMe JSON 缺少有效的 shapes 数组")
 
-        stem = record.output_stem or flattened_output_stem(
-            record.image_path, dataset_root
-        )
+        relative = relative_output_path(record.image_path, dataset_root)
+        stem = relative.stem
         generated = skipped = 0
         with Image.open(record.image_path) as opened:
             opened.load()
@@ -61,7 +60,12 @@ class AnnotationCropEngine:
                     skipped += 1
                     continue
                 label = self._safe_folder_name(shape.get("label"))
-                target = output_directory / label / f"{stem}_{index:03d}.png"
+                # Preserve the complete source hierarchy and place the generated
+                # class directory at the source image's deepest directory level.
+                target = (
+                    output_directory / relative.parent / label
+                    / f"{stem}_{index:03d}.png"
+                )
                 save_image(image.crop((left, top, right, bottom)), target)
                 generated += 1
         return generated, 0, skipped

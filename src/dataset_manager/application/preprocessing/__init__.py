@@ -1,6 +1,6 @@
 from dataset_manager.application.preprocessing.models import (
     AnnotationCropConfig, AugmentationConfig, BlankImageConfig, ConversionConfig, CropConfig,
-    LabelDirectoryMode, LabelRenameConfig, LabelRetentionMode, LabelSplitConfig,
+    DatasetSplitConfig, LabelDirectoryMode, LabelRenameConfig, LabelRetentionMode, LabelSplitConfig,
     OperationType, ProcessingConfig, ProcessingProgress,
     ProcessingResult, ProcessingScope, ScopePreview,
 )
@@ -8,7 +8,7 @@ from dataset_manager.application.preprocessing.preprocessing_service import Prep
 
 __all__ = [
     "AnnotationCropConfig", "AugmentationConfig", "BlankImageConfig", "ConversionConfig",
-    "CropConfig", "LabelDirectoryMode", "LabelRenameConfig", "LabelRetentionMode",
+    "CropConfig", "DatasetSplitConfig", "LabelDirectoryMode", "LabelRenameConfig", "LabelRetentionMode",
     "LabelSplitConfig", "OperationType", "PreprocessingService", "ProcessingConfig",
     "ProcessingProgress", "ProcessingResult", "ProcessingScope", "ScopePreview",
 ]
