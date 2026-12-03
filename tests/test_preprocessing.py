@@ -511,11 +511,13 @@ class PreprocessingTests(unittest.TestCase):
     def test_annotation_crop_outputs_yolo_classification_folders(self) -> None:
         before_image = digest(self.valid_image)
         before_json = digest(self.valid_json)
-        result = self.service.execute(self.config(
-            OperationType.ANNOTATION_CROP,
+        result = self.service.execute(ProcessingConfig(
+            self.project_id, self.dataset_id, "",
+            ProcessingScope.VALID_ANNOTATIONS, OperationType.ANNOTATION_CROP,
             annotation_crop=AnnotationCropConfig(padding=2),
         ))
         output = Path(result.output_directory)
+        self.assertEqual(output.parent.resolve(), self.source.resolve())
         defect = output / "defect" / "valid_001.png"
         region = output / "region" / "valid_002.png"
         self.assertTrue(defect.is_file())

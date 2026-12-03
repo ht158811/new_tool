@@ -123,11 +123,16 @@ class PreprocessingService:
                 config, source_root, records, selected_records, progress, cancelled
             )
         selected = self._assign_output_stems(selected_records)
-        if not config.output_root.strip():
-            raise ValueError("必须指定输出目录")
-        output_root = self._validate_output(
-            Path(config.output_root), Path(dataset.root_path), source_root
-        )
+        if config.operation is OperationType.ANNOTATION_CROP:
+            # Classification crops are intentionally generated under the selected
+            # source root. The original images/JSON are never overwritten.
+            output_root = source_root.resolve()
+        else:
+            if not config.output_root.strip():
+                raise ValueError("必须指定输出目录")
+            output_root = self._validate_output(
+                Path(config.output_root), Path(dataset.root_path), source_root
+            )
         final_directory = self._result_directory(
             output_root, config.operation, config.result_name
         )

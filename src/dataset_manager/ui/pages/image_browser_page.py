@@ -116,7 +116,7 @@ class ImageBrowserPage(QWidget):
         self._delete_shape_button.clicked.connect(self._delete_current_shape)
         self._delete_shape_button.setEnabled(False)
         action_row.addWidget(self._delete_shape_button)
-        self._delete_json_button = QPushButton("删除 JSON… (E)")
+        self._delete_json_button = QPushButton("删除 JSON (E)")
         self._delete_json_button.setObjectName("deleteAnnotationButton")
         self._delete_json_button.clicked.connect(self._delete_current_annotation)
         self._delete_json_button.setEnabled(False)
@@ -505,18 +505,7 @@ class ImageBrowserPage(QWidget):
         shape_index = self._selected_shape_index
         if shape_index < 0 or shape_index >= len(document.shapes):
             return
-        shape = document.shapes[shape_index]
-        if shape.shape_type != "rectangle":
-            return
-        answer = QMessageBox.question(
-            self,
-            "确认删除标注框",
-            f"将从 JSON 中删除第 {shape_index + 1} 个标注：{shape.label}\n"
-            "图片文件不会被删除。此操作会立即写入 JSON，是否继续？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
+        if document.shapes[shape_index].shape_type != "rectangle":
             return
         try:
             self._annotation_service.delete_shape(image.annotation_path, shape_index)
@@ -531,17 +520,6 @@ class ImageBrowserPage(QWidget):
     def _delete_current_annotation(self) -> None:
         image = self._current_image
         if image is None or image.annotation_path is None:
-            return
-        annotation_path = Path(image.annotation_path)
-        answer = QMessageBox.question(
-            self,
-            "确认删除 JSON 标注",
-            f"即将永久删除：{annotation_path.name}\n\n"
-            "对应图片不会被删除，但此 JSON 文件删除后无法通过软件恢复。是否继续？",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        if answer != QMessageBox.StandardButton.Yes:
             return
         try:
             self._annotation_service.delete_annotation(image.annotation_path)

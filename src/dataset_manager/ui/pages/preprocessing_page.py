@@ -547,6 +547,7 @@ class PreprocessingPage(QWidget):
     def _select_operation(self, operation: OperationType, index: int) -> None:
         self._operation = operation
         self._config_stack.setCurrentIndex(index)
+        source_output = operation is OperationType.ANNOTATION_CROP
         in_place = operation in {
             OperationType.LABEL_RENAME, OperationType.DELETE_UNANNOTATED,
             OperationType.DELETE_BLANK,
@@ -555,13 +556,17 @@ class PreprocessingPage(QWidget):
             "输出目录（当前功能直接操作原数据，无需填写）"
             if in_place else "输出目录（强制）"
         )
-        self._output.setEnabled(not in_place)
-        self._output_browse.setEnabled(not in_place)
+        if source_output:
+            self._output_box.setTitle("输出目录（自动使用当前处理根目录）")
+        self._output.setEnabled(not in_place and not source_output)
+        self._output_browse.setEnabled(not in_place and not source_output)
         self._result_name.setEnabled(not in_place)
         self._output.setPlaceholderText(
             "当前功能直接操作原数据"
             if in_place else "必须选择原始数据集之外的输出目录"
         )
+        if source_output:
+            self._output.setPlaceholderText("自动在当前处理根目录中生成分类裁剪结果")
         label_operation = operation in {
             OperationType.ANNOTATION_CROP, OperationType.LABEL_SPLIT,
             OperationType.LABEL_RENAME,
@@ -707,7 +712,8 @@ class PreprocessingPage(QWidget):
             OperationType.LABEL_RENAME, OperationType.DELETE_UNANNOTATED,
             OperationType.DELETE_BLANK,
         }
-        if not in_place and not config.output_root:
+        source_output = config.operation is OperationType.ANNOTATION_CROP
+        if not in_place and not source_output and not config.output_root:
             QMessageBox.warning(self, "缺少输出目录", "请手动选择输出目录。")
             return
         if in_place:
@@ -746,6 +752,17 @@ class PreprocessingPage(QWidget):
                     "配对的 JSON 会一并删除；取消或失败会恢复暂存文件，是否继续？"
                 )
                 title = "确认永久删除空白图片"
+        elif source_output:
+            confirmation = (
+                f"数据集 ID：{config.dataset_id}\n处理功能：标注区域裁剪\n"
+                f"处理根目录：{config.source_root}\n"
+                f"预计处理：{preview.selected_total} 张图片\n"
+                f"标注框外扩：{config.annotation_crop.padding} px\n"
+                f"并行线程：{config.worker_count}\n\n"
+                "裁剪结果将直接在当前处理根目录下新建独立结果文件夹，按标签建立"
+                "类别目录；原始图片和 JSON 不会被覆盖。是否继续？"
+            )
+            title = "确认在原数据目录生成分类裁剪结果"
         else:
             confirmation = (
                 f"数据集 ID：{config.dataset_id}\n处理功能：{config.operation.value}\n"
@@ -875,8 +892,8 @@ class PreprocessingPage(QWidget):
     def _update_enabled(self) -> None:
         output_ready = bool(
             self._operation in {
-                OperationType.LABEL_RENAME, OperationType.DELETE_UNANNOTATED,
-                OperationType.DELETE_BLANK,
+                OperationType.ANNOTATION_CROP, OperationType.LABEL_RENAME,
+                OperationType.DELETE_UNANNOTATED, OperationType.DELETE_BLANK,
             }
             or self._output.text().strip()
         )

@@ -222,10 +222,9 @@ class ImageBrowserPageTests(unittest.TestCase):
 
             page._select_rectangle(0)
             self.assertTrue(page._delete_shape_button.isEnabled())
-            with patch.object(
-                QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
-            ):
+            with patch.object(QMessageBox, "question") as question:
                 page._delete_shape_shortcut.activated.emit()
+                question.assert_not_called()
             remaining = json.loads(annotation_path.read_text(encoding="utf-8"))["shapes"]
             self.assertEqual([shape["label"] for shape in remaining], ["other", "added"])
             self.assertTrue(image_path.exists())
@@ -240,10 +239,9 @@ class ImageBrowserPageTests(unittest.TestCase):
             page._add_rectangle_shortcut.activated.emit()
             self.assertFalse(page._add_rectangle_button.isChecked())
 
-            with patch.object(
-                QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes
-            ):
+            with patch.object(QMessageBox, "question") as question:
                 page._delete_json_shortcut.activated.emit()
+                question.assert_not_called()
             self.assertFalse(annotation_path.exists())
             self.assertTrue(image_path.exists())
             self.assertFalse(page._delete_shape_button.isEnabled())
